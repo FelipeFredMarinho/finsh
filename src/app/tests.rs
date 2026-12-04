@@ -222,6 +222,22 @@ fn dashboard_largest_positions_by_class() {
 }
 
 #[test]
+fn positions_sort_by_class() {
+    let mut h = Harness::new();
+    h.seed();
+    h.key(KeyCode::Char('2')).key(KeyCode::Char('s'));
+    assert_eq!(h.app.pos_sort, PosSort::Class);
+    let order: Vec<&str> = h
+        .app
+        .visible_positions()
+        .iter()
+        .map(|p| p.ticker.as_str())
+        .collect();
+    assert_eq!(order, ["PETR4", "ITSA4", "HGLG11", "MXRF11", "BOVA11"]);
+    assert!(h.screen().contains("sorted by class"));
+}
+
+#[test]
 fn fixed_income_form_and_valuation() {
     let mut h = Harness::new();
     h.key(KeyCode::Char('5')).key(KeyCode::Char('a'));

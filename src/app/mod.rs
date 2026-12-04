@@ -148,6 +148,7 @@ pub enum Modal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PosSort {
     Value,
+    Class,
     Ticker,
     PnlPct,
     DayPct,
@@ -156,7 +157,8 @@ pub enum PosSort {
 impl PosSort {
     fn next(self) -> PosSort {
         match self {
-            PosSort::Value => PosSort::Ticker,
+            PosSort::Value => PosSort::Class,
+            PosSort::Class => PosSort::Ticker,
             PosSort::Ticker => PosSort::PnlPct,
             PosSort::PnlPct => PosSort::DayPct,
             PosSort::DayPct => PosSort::Value,
@@ -166,6 +168,7 @@ impl PosSort {
     pub fn label(self) -> &'static str {
         match self {
             PosSort::Value => "value",
+            PosSort::Class => "class",
             PosSort::Ticker => "ticker",
             PosSort::PnlPct => "P&L %",
             PosSort::DayPct => "day %",
@@ -356,6 +359,11 @@ impl App {
         match self.pos_sort {
             PosSort::Ticker => {}
             PosSort::Value => v.sort_by_key(|p| std::cmp::Reverse(p.market_value())),
+            // Stock, FII, ETF, BDR; biggest first within each class.
+            PosSort::Class => v.sort_by_key(|p| {
+                let class = AssetClass::ALL.iter().position(|c| *c == p.class);
+                (class, std::cmp::Reverse(p.market_value()))
+            }),
             PosSort::PnlPct => v.sort_by(|a, b| desc(a.unrealized_pct(), b.unrealized_pct())),
             PosSort::DayPct => v.sort_by(|a, b| desc(a.day_change_pct(), b.day_change_pct())),
         }

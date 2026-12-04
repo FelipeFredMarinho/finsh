@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Row, Table};
+use ratatui::widgets::{Cell, Row, Table};
 use rust_decimal::Decimal;
 
 use super::{empty, pnl_cell, right, theme};
@@ -54,7 +54,8 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
             };
             Row::new(vec![
                 ticker.bold().into(),
-                p.class.label().into(),
+                Cell::from(p.class.label())
+                    .style(ratatui::style::Style::new().fg(theme::class_color(p.class))),
                 right(fmt_qty(p.quantity)),
                 right(fmt_money(p.avg_price())),
                 right(p.last_price.map_or("—".into(), fmt_money)),
