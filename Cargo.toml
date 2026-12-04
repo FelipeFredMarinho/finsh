@@ -1,0 +1,20 @@
+[package]
+name = "finsh"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+calamine = { version = "0.39.0", features = ["chrono"] }
+chrono = "0.4.45"
+csv = "1.4.0"
+directories = "6.0.0"
+ratatui = "0.30.2"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rust_decimal = "1.43.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+ureq = { version = "3.5.2", features = ["json"] }
+
+[dev-dependencies]
+rust_decimal_macros = "1.40.0"
