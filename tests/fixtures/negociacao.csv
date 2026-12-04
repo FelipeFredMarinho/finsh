@@ -1,0 +1,6 @@
+Data do Negócio;Tipo de Movimentação;Mercado;Prazo/Vencimento;Instituição;Código de Negociação;Quantidade;Preço;Valor
+09/03/2026;Compra;Mercado à Vista;-;XP INVESTIMENTOS CCTVM S/A;PETR4;100;R$ 1.234,56;R$ 123.456,00
+10/03/2026;Compra;Mercado Fracionário;-;XP INVESTIMENTOS CCTVM S/A;PETR4F;5;R$ 38,10;R$ 190,50
+10/03/2026;Compra;Mercado Fracionário;-;XP INVESTIMENTOS CCTVM S/A;PETR4F;5;R$ 38,10;R$ 190,50
+11/03/2026;Compra;Opção de Compra;20/03/2026;XP INVESTIMENTOS CCTVM S/A;PETRC400;100;R$ 0,50;R$ 50,00
+12/03/2026;Venda;Mercado à Vista;-;XP INVESTIMENTOS CCTVM S/A;PETR4;50;R$ 40,00;R$ 2.000,00
