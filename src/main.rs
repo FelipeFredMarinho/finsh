@@ -1,3 +1,4 @@
+mod db;
 mod domain;
 mod num;
 
