@@ -205,6 +205,23 @@ fn dashboard_allocation_strip() {
 }
 
 #[test]
+fn dashboard_largest_positions_by_class() {
+    let mut h = Harness::new();
+    h.seed();
+    h.key(KeyCode::Char('c'));
+    let s = h.screen();
+    let s = &s[s.find("Largest positions · by class").expect("grouped title")..];
+    // Group headers carry the class total; items sit under their class.
+    let fii = s.find("■ FII").unwrap();
+    let hglg = s.find("  HGLG11").unwrap();
+    let stock = s.find("■ Stock").unwrap();
+    assert!(fii < hglg && hglg < stock, "HGLG11 listed under FII");
+    assert!(s.contains("CDB X"), "fixed income has its own group");
+    h.key(KeyCode::Char('c'));
+    assert!(!h.screen().contains("by class ·"));
+}
+
+#[test]
 fn fixed_income_form_and_valuation() {
     let mut h = Harness::new();
     h.key(KeyCode::Char('5')).key(KeyCode::Char('a'));

@@ -5,7 +5,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Bar, BarChart, BarGroup, Paragraph, Row, Table};
+use ratatui::widgets::{Bar, BarChart, BarGroup, Cell, Paragraph, Row, Table};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
@@ -228,45 +228,212 @@ fn draw_allocation(f: &mut Frame, area: Rect, app: &App, t: &Totals) {
     );
 }
 
-fn draw_top_positions(f: &mut Frame, area: Rect, app: &App, equity: Decimal) {
-    let mut open: Vec<_> = app.data.report.open().collect();
-    open.sort_by_key(|p| std::cmp::Reverse(p.market_value()));
-    let rows = open
+struct Item {
+    name: String,
+    price: Option<Decimal>,
+    value: Decimal,
+    day: Option<Decimal>,
+    pnl: Option<Decimal>,
+    pnl_pct: Option<Decimal>,
+}
+
+impl Item {
+    fn of(p: &crate::domain::portfolio::Position) -> Item {
+        Item {
+            name: p.ticker.clone(),
+            price: p.last_price,
+            value: p.market_value(),
+            day: p.day_change_pct(),
+            pnl: p.unrealized(),
+            pnl_pct: p.unrealized_pct(),
+        }
+    }
+}
+
+struct Group {
+    label: &'static str,
+    color: Color,
+    value: Decimal,
+    items: Vec<Item>,
+}
+
+/// Open positions (and active fixed income) grouped by class, biggest group and item first.
+fn groups(app: &App) -> Vec<Group> {
+    let mut groups: Vec<Group> = AssetClass::ALL
         .iter()
-        .take(area.height.saturating_sub(3) as usize)
-        .map(|p| {
-            let weight = if equity.is_zero() {
-                Decimal::ZERO
-            } else {
-                p.market_value() / equity * Decimal::ONE_HUNDRED
-            };
-            Row::new(vec![
-                p.ticker.clone().bold().into(),
-                right(fmt_money(p.market_value())),
-                right(crate::num::fmt_fixed(weight, 1) + "%"),
-                pnl_cell(p.day_change_pct(), fmt_pct),
-                pnl_cell(p.unrealized_pct(), fmt_pct),
-            ])
-        });
-    let header = Row::new(vec![
-        "Ticker".into(),
-        right("Value"),
-        right("Weight"),
-        right("Day"),
-        right("P&L"),
-    ])
-    .style(theme::dim());
+        .map(|c| {
+            let items = app
+                .data
+                .report
+                .open()
+                .filter(|p| p.class == *c)
+                .map(Item::of)
+                .collect();
+            Group {
+                label: c.label(),
+                color: theme::class_color(*c),
+                value: Decimal::ZERO,
+                items,
+            }
+        })
+        .collect();
+    let fixed = app
+        .data
+        .fis
+        .iter()
+        .zip(&app.data.fi_values)
+        .filter(|(_, v)| v.status != Status::Redeemed)
+        .map(|(f, v)| Item {
+            name: f.name.clone(),
+            price: None,
+            value: v.gross,
+            day: None,
+            pnl: Some(v.gross - f.principal),
+            pnl_pct: (!f.principal.is_zero())
+                .then(|| (v.gross - f.principal) / f.principal * Decimal::ONE_HUNDRED),
+        })
+        .collect();
+    groups.push(Group {
+        label: "Fixed income",
+        color: theme::fixed_income_color(),
+        value: Decimal::ZERO,
+        items: fixed,
+    });
+    groups.retain(|g| !g.items.is_empty());
+    for g in &mut groups {
+        g.items.sort_by_key(|i| std::cmp::Reverse(i.value));
+        g.value = g.items.iter().map(|i| i.value).sum();
+    }
+    groups.sort_by_key(|g| std::cmp::Reverse(g.value));
+    groups
+}
+
+/// Largest `k` such that every group header plus up to `k` items per group fits in `rows`.
+fn items_per_group(groups: &[Group], rows: usize) -> usize {
+    let most = groups.iter().map(|g| g.items.len()).max().unwrap_or(0);
+    (0..=most)
+        .rev()
+        .find(|&k| groups.iter().map(|g| 1 + g.items.len().min(k)).sum::<usize>() <= rows)
+        .unwrap_or(0)
+}
+
+fn draw_top_positions(f: &mut Frame, area: Rect, app: &App, equity: Decimal) {
+    let weight = |v: Decimal| {
+        if equity.is_zero() {
+            Decimal::ZERO
+        } else {
+            v / equity * Decimal::ONE_HUNDRED
+        }
+    };
     let widths = [
-        Constraint::Length(8),
-        Constraint::Fill(1),
+        Constraint::Length(22),
+        Constraint::Length(12),
+        Constraint::Length(15),
         Constraint::Length(7),
-        Constraint::Length(8),
+        Constraint::Fill(1),
+        Constraint::Length(9),
+        Constraint::Length(15),
         Constraint::Length(9),
     ];
+    // Bars fill the leftover column width, the biggest row (a class total when grouped)
+    // getting the full width. 2 borders + 7 column gaps, 1 spare cell.
+    let fixed: u16 = 22 + 12 + 15 + 7 + 9 + 15 + 9 + 2 + 7 + 1;
+    let bar_w = area.width.saturating_sub(fixed).max(4) as f64;
+    let biggest = if app.top_by_class {
+        groups(app).first().map(|g| g.value)
+    } else {
+        app.data.report.open().map(|p| p.market_value()).max()
+    }
+    .unwrap_or_default();
+    let bar = |v: Decimal, color: Color| {
+        let ratio = if biggest.is_zero() {
+            0.0
+        } else {
+            (v / biggest).to_f64().unwrap_or(0.0)
+        };
+        let n = (ratio * bar_w).round() as usize;
+        Cell::from(Span::styled("▆".repeat(n), Style::new().fg(color)))
+    };
+    let row = |name: Cell<'static>, i: &Item, color: Color| {
+        Row::new(vec![
+            name,
+            right(i.price.map_or(String::new(), fmt_money)),
+            right(fmt_money(i.value)),
+            right(crate::num::fmt_fixed(weight(i.value), 1) + "%"),
+            bar(i.value, color),
+            pnl_cell(i.day, fmt_pct),
+            pnl_cell(i.pnl, fmt_signed_money),
+            pnl_cell(i.pnl_pct, fmt_pct),
+        ])
+    };
+    let capacity = area.height.saturating_sub(3) as usize;
+
+    let (title, rows): (&str, Vec<Row>) = if app.top_by_class {
+        let groups = groups(app);
+        let k = items_per_group(&groups, capacity);
+        let mut rows = Vec::new();
+        for g in &groups {
+            let pnl: Decimal = g.items.iter().filter_map(|i| i.pnl).sum();
+            let cost = g.value - pnl;
+            let total = Item {
+                name: g.label.to_string(),
+                price: None,
+                value: g.value,
+                day: None,
+                pnl: Some(pnl),
+                pnl_pct: (!cost.is_zero()).then(|| pnl / cost * Decimal::ONE_HUNDRED),
+            };
+            let name = Line::from(vec![
+                Span::styled("■ ", Style::new().fg(g.color)),
+                Span::raw(g.label),
+            ]);
+            rows.push(row(name.into(), &total, g.color).bold());
+            for i in g.items.iter().take(k) {
+                rows.push(row(format!("  {}", i.name).into(), i, g.color));
+            }
+            if g.items.len() > k {
+                rows.push(Row::new(vec![
+                    Cell::from(format!("  … {} more", g.items.len() - k)).style(theme::dim()),
+                ]));
+            }
+        }
+        rows.truncate(capacity);
+        ("Largest positions · by class", rows)
+    } else {
+        let mut open: Vec<_> = app.data.report.open().collect();
+        open.sort_by_key(|p| std::cmp::Reverse(p.market_value()));
+        let rows = open
+            .iter()
+            .take(capacity)
+            .map(|p| {
+                row(
+                    p.ticker.clone().bold().into(),
+                    &Item::of(p),
+                    theme::class_color(p.class),
+                )
+            })
+            .collect();
+        ("Largest positions", rows)
+    };
+
+    let header = Row::new(vec![
+        "Name".into(),
+        right("Price"),
+        right("Value"),
+        right("Weight"),
+        "".into(),
+        right("Day"),
+        right("P&L"),
+        right("P&L %"),
+    ])
+    .style(theme::dim());
+    let other = if app.top_by_class { "overall" } else { "by class" };
     f.render_widget(
-        Table::new(rows, widths)
-            .header(header)
-            .block(block("Largest positions")),
+        Table::new(rows, widths).header(header).block(
+            block(title).title_bottom(
+                Line::styled(format!(" c: {other} "), theme::dim()).right_aligned(),
+            ),
+        ),
         area,
     );
 }

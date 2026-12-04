@@ -102,7 +102,7 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let hints = match app.tab {
-        Tab::Dashboard => "r refresh · ? help · q quit",
+        Tab::Dashboard => "c positions by class/overall · r refresh · ? help · q quit",
         Tab::Positions => {
             "↵ transactions · a add tx · v add dividend · e edit asset · s sort · z closed · w warnings · ? help"
         }

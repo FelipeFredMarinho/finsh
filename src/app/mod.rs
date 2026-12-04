@@ -216,6 +216,8 @@ pub struct App {
     pub positions: ListView,
     pub pos_sort: PosSort,
     pub show_closed: bool,
+    /// Dashboard: group the largest positions by class instead of one ranking.
+    pub top_by_class: bool,
     pub txs: ListView,
     pub divs: ListView,
     pub fis: ListView,
@@ -294,6 +296,7 @@ impl App {
             positions: ListView::default(),
             pos_sort: PosSort::Value,
             show_closed: false,
+            top_by_class: false,
             txs: ListView::default(),
             divs: ListView::default(),
             fis: ListView::default(),
@@ -571,7 +574,11 @@ impl App {
     fn tab_key(&mut self, key: KeyEvent) {
         let code = key.code;
         match self.tab {
-            Tab::Dashboard => {}
+            Tab::Dashboard => {
+                if code == KeyCode::Char('c') {
+                    self.top_by_class = !self.top_by_class;
+                }
+            }
             Tab::Positions => {
                 let len = self.visible_positions().len();
                 if self.positions.navigate(code, len) {
@@ -1038,6 +1045,9 @@ fn help(db_path: &Path) -> Modal {
         "Tables",
         "  ↑↓ / j k / PgUp PgDn / g G   move",
         "  a add   e edit   d delete   / filter by ticker   Esc clear filter",
+        "",
+        "Dashboard",
+        "  c  largest positions: overall ranking / grouped by class",
         "",
         "Positions",
         "  Enter  show transactions of the ticker      a  add transaction",
