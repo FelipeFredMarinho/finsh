@@ -72,7 +72,13 @@ pub fn fmt_fixed(d: Decimal, places: u32) -> String {
 }
 
 pub fn fmt_money(d: Decimal) -> String {
-    format!("R$ {}", fmt_fixed(d, 2))
+    let n = fmt_fixed(d, 2);
+    match n.strip_prefix('-') {
+        // Brazilian convention puts the sign before the currency: -R$ 1,00.
+        Some(abs) if abs.chars().any(|c| c.is_ascii_digit() && c != '0') => format!("-R$ {abs}"),
+        Some(abs) => format!("R$ {abs}"),
+        None => format!("R$ {n}"),
+    }
 }
 
 /// Money with an explicit sign, for P&L columns.
@@ -129,7 +135,10 @@ mod tests {
     #[test]
     fn formats() {
         assert_eq!(fmt_money(dec!(1234567.891)), "R$ 1.234.567,89");
-        assert_eq!(fmt_money(dec!(-0.5)), "R$ -0,50");
+        assert_eq!(fmt_money(dec!(-0.5)), "-R$ 0,50");
+        assert_eq!(fmt_money(dec!(-1234.5)), "-R$ 1.234,50");
+        assert_eq!(fmt_money(dec!(-0.001)), "R$ 0,00");
+        assert_eq!(fmt_signed_money(dec!(-162)), "-R$ 162,00");
         assert_eq!(fmt_money(dec!(0)), "R$ 0,00");
         assert_eq!(fmt_pct(dec!(12.345)), "+12,35%");
         assert_eq!(fmt_qty(dec!(1500.000)), "1.500");
