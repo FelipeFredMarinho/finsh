@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
 use super::model::{Asset, AssetClass, Dividend, Quote, Transaction, TxKind};
@@ -109,6 +110,56 @@ fn same_day_rank(kind: TxKind) -> u8 {
     }
 }
 
+/// Applies one transaction to a position, recording data problems in `warnings`.
+fn apply(pos: &mut Position, tx: &Transaction, warnings: &mut Vec<String>) {
+    match tx.kind {
+        TxKind::Buy => {
+            pos.total_cost += tx.quantity * tx.price + tx.fees;
+            pos.quantity += tx.quantity;
+        }
+        TxKind::Sell => {
+            let mut qty = tx.quantity;
+            if qty > pos.quantity {
+                warnings.push(format!(
+                    "{}: sell of {} on {} exceeds the {} held",
+                    tx.ticker,
+                    qty.normalize(),
+                    tx.date.format("%d/%m/%Y"),
+                    pos.quantity.normalize()
+                ));
+                qty = pos.quantity;
+            }
+            let avg = pos.avg_price();
+            // Fees are charged on the whole order even when it had to be clamped.
+            pos.realized += qty * (tx.price - avg) - tx.fees;
+            pos.quantity -= qty;
+            pos.total_cost = if pos.quantity.is_zero() {
+                Decimal::ZERO
+            } else {
+                pos.quantity * avg
+            };
+        }
+        TxKind::Split => pos.quantity += tx.quantity,
+        TxKind::Grouping => {
+            if tx.quantity >= pos.quantity {
+                warnings.push(format!(
+                    "{}: reverse split on {} removes {} of only {} held",
+                    tx.ticker,
+                    tx.date.format("%d/%m/%Y"),
+                    tx.quantity.normalize(),
+                    pos.quantity.normalize()
+                ));
+            } else {
+                pos.quantity -= tx.quantity;
+            }
+        }
+        TxKind::Bonus => {
+            pos.quantity += tx.quantity;
+            pos.total_cost += tx.quantity * tx.price;
+        }
+    }
+}
+
 pub fn compute(
     assets: &[Asset],
     txs: &[Transaction],
@@ -136,52 +187,7 @@ pub fn compute(
         let pos = positions
             .entry(tx.ticker.clone())
             .or_insert_with(|| Position::new(&tx.ticker, class(&tx.ticker)));
-        match tx.kind {
-            TxKind::Buy => {
-                pos.total_cost += tx.quantity * tx.price + tx.fees;
-                pos.quantity += tx.quantity;
-            }
-            TxKind::Sell => {
-                let mut qty = tx.quantity;
-                if qty > pos.quantity {
-                    warnings.push(format!(
-                        "{}: sell of {} on {} exceeds the {} held",
-                        tx.ticker,
-                        qty.normalize(),
-                        tx.date.format("%d/%m/%Y"),
-                        pos.quantity.normalize()
-                    ));
-                    qty = pos.quantity;
-                }
-                let avg = pos.avg_price();
-                // Fees are charged on the whole order even when it had to be clamped.
-                pos.realized += qty * (tx.price - avg) - tx.fees;
-                pos.quantity -= qty;
-                pos.total_cost = if pos.quantity.is_zero() {
-                    Decimal::ZERO
-                } else {
-                    pos.quantity * avg
-                };
-            }
-            TxKind::Split => pos.quantity += tx.quantity,
-            TxKind::Grouping => {
-                if tx.quantity >= pos.quantity {
-                    warnings.push(format!(
-                        "{}: reverse split on {} removes {} of only {} held",
-                        tx.ticker,
-                        tx.date.format("%d/%m/%Y"),
-                        tx.quantity.normalize(),
-                        pos.quantity.normalize()
-                    ));
-                } else {
-                    pos.quantity -= tx.quantity;
-                }
-            }
-            TxKind::Bonus => {
-                pos.quantity += tx.quantity;
-                pos.total_cost += tx.quantity * tx.price;
-            }
-        }
+        apply(pos, tx, &mut warnings);
     }
 
     for d in dividends {
@@ -204,10 +210,67 @@ pub fn compute(
     }
 }
 
+/// One day of a position's history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Point {
+    pub date: NaiveDate,
+    /// Cost basis of the shares held at the end of the day.
+    pub invested: Decimal,
+    /// Shares held × that day's close.
+    pub value: Decimal,
+}
+
+/// Invested vs. market value of one ticker, from its first transaction through the last close.
+///
+/// Values use each day's close, carried forward over days without one; before the first known
+/// close, the last trade price stands in. `txs` may hold other tickers; they are ignored.
+pub fn timeline(
+    ticker: &str,
+    txs: &[Transaction],
+    closes: &BTreeMap<NaiveDate, Decimal>,
+) -> Vec<Point> {
+    let mut mine: Vec<&Transaction> = txs.iter().filter(|t| t.ticker == ticker).collect();
+    mine.sort_by_key(|t| (t.date, same_day_rank(t.kind), t.id));
+    let Some(first) = mine.first().map(|t| t.date) else {
+        return Vec::new();
+    };
+
+    let mut dates: Vec<NaiveDate> = closes.range(first..).map(|(d, _)| *d).collect();
+    dates.extend(mine.iter().map(|t| t.date));
+    dates.sort();
+    dates.dedup();
+
+    let mut pos = Position::new(ticker, AssetClass::guess(ticker));
+    let mut warnings = Vec::new();
+    let mut pending = mine.into_iter().peekable();
+    let mut last_trade_price = None;
+    let mut out = Vec::with_capacity(dates.len());
+    for date in dates {
+        while let Some(tx) = pending.next_if(|t| t.date <= date) {
+            if matches!(tx.kind, TxKind::Buy | TxKind::Sell) {
+                last_trade_price = Some(tx.price);
+            }
+            apply(&mut pos, tx, &mut warnings);
+        }
+        let price = closes
+            .range(..=date)
+            .next_back()
+            .map(|(_, p)| *p)
+            .or(last_trade_price)
+            .unwrap_or_default();
+        out.push(Point {
+            date,
+            invested: pos.total_cost,
+            value: pos.quantity * price,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
+    use chrono::Datelike;
     use rust_decimal_macros::dec;
 
     fn tx(
@@ -343,5 +406,38 @@ mod tests {
         assert_eq!(p.unrealized(), Some(dec!(60)));
         assert_eq!(p.unrealized_pct(), Some(dec!(20)));
         assert_eq!(p.day_change_pct(), Some(dec!(-10)));
+    }
+
+    #[test]
+    fn timeline_tracks_invested_and_value() {
+        let d = |day| NaiveDate::from_ymd_opt(2026, 1, day).unwrap();
+        let txs = [
+            tx(1, 5, TxKind::Buy, dec!(100), dec!(30), dec!(0)),
+            tx(2, 7, TxKind::Sell, dec!(50), dec!(33), dec!(0)),
+            tx(3, 9, TxKind::Split, dec!(50), dec!(0), dec!(0)),
+        ];
+        // No close on the 5th (bought before data starts) and none on the 8th (holiday).
+        let closes: BTreeMap<_, _> = [
+            (d(2), dec!(29)),
+            (d(6), dec!(31)),
+            (d(7), dec!(33)),
+            (d(9), dec!(17)),
+        ]
+        .into();
+        let t = timeline("PETR4", &txs, &closes);
+        let got: Vec<_> = t
+            .iter()
+            .map(|p| (p.date.day(), p.invested, p.value))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (5, dec!(3000), dec!(2900)), // carries the close from the 2nd
+                (6, dec!(3000), dec!(3100)),
+                (7, dec!(1500), dec!(1650)), // sold half at 33
+                (9, dec!(1500), dec!(1700)), // 2:1 split, cost unchanged
+            ]
+        );
+        assert!(timeline("VALE3", &txs, &closes).is_empty());
     }
 }

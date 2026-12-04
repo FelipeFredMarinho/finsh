@@ -8,7 +8,10 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 
 /// Ordered migrations; index + 1 is the schema version stored in `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema.sql"),
+    include_str!("price_history.sql"),
+];
 
 pub const SERIES_CDI: i64 = 12;
 pub const SERIES_IPCA: i64 = 433;

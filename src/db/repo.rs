@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
 use anyhow::Result;
@@ -383,6 +383,39 @@ impl Db {
             )?;
             for (d, v) in points {
                 stmt.execute(params![series, ds(*d), v.to_string()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn price_history(&self) -> Result<HashMap<String, BTreeMap<NaiveDate, Decimal>>> {
+        let mut out: HashMap<String, BTreeMap<NaiveDate, Decimal>> = HashMap::new();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ticker, date, close FROM price_history")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, date(r, 1)?, dec(r, 2)?))
+        })?;
+        for row in rows {
+            let (ticker, d, close) = row?;
+            out.entry(ticker).or_default().insert(d, close);
+        }
+        Ok(out)
+    }
+
+    pub fn save_price_history(
+        &mut self,
+        ticker: &str,
+        points: &[(NaiveDate, Decimal)],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO price_history (ticker, date, close) VALUES (?1, ?2, ?3)",
+            )?;
+            for (d, close) in points {
+                stmt.execute(params![ticker, ds(*d), close.to_string()])?;
             }
         }
         tx.commit()?;

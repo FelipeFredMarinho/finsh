@@ -19,6 +19,11 @@ pub enum Request {
     Quotes(Vec<String>),
     /// (SGS series code, first date to fetch)
     Rates(Vec<(i64, NaiveDate)>),
+    /// Daily closes for a ticker from the given date through yesterday.
+    History {
+        ticker: String,
+        from: NaiveDate,
+    },
 }
 
 pub enum Update {
@@ -40,6 +45,14 @@ pub enum Update {
         error: String,
     },
     RatesDone,
+    History {
+        ticker: String,
+        points: Vec<(NaiveDate, Decimal)>,
+    },
+    HistoryFailed {
+        ticker: String,
+        error: String,
+    },
 }
 
 pub struct Market {
@@ -117,6 +130,19 @@ fn worker(requests: Receiver<Request>, updates: Sender<Update>) {
                     }
                 }
                 updates.send(Update::RatesDone)
+            }
+            Request::History { ticker, from } => {
+                // Today's bar is still moving; the live quote covers today.
+                let yesterday = Local::now().date_naive() - chrono::Days::new(1);
+                updates.send(
+                    match yahoo::fetch_history(&agent, &ticker, from, yesterday) {
+                        Ok(points) => Update::History { ticker, points },
+                        Err(e) => Update::HistoryFailed {
+                            ticker,
+                            error: format!("{e:#}"),
+                        },
+                    },
+                )
             }
         };
         if sent.is_err() {

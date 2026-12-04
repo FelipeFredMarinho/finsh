@@ -129,7 +129,13 @@ fn split_cells(values: &[f64], width: usize) -> Vec<usize> {
     let exact: Vec<f64> = values.iter().map(|v| v / total * width as f64).collect();
     let mut cells: Vec<usize> = exact
         .iter()
-        .map(|e| if *e > 0.0 { (e.floor() as usize).max(1) } else { 0 })
+        .map(|e| {
+            if *e > 0.0 {
+                (e.floor() as usize).max(1)
+            } else {
+                0
+            }
+        })
         .collect();
     // Hand out the leftover cells by largest fractional part.
     let mut order: Vec<usize> = (0..values.len()).filter(|&i| values[i] > 0.0).collect();
@@ -313,7 +319,13 @@ fn items_per_group(groups: &[Group], rows: usize) -> usize {
     let most = groups.iter().map(|g| g.items.len()).max().unwrap_or(0);
     (0..=most)
         .rev()
-        .find(|&k| groups.iter().map(|g| 1 + g.items.len().min(k)).sum::<usize>() <= rows)
+        .find(|&k| {
+            groups
+                .iter()
+                .map(|g| 1 + g.items.len().min(k))
+                .sum::<usize>()
+                <= rows
+        })
         .unwrap_or(0)
 }
 
@@ -427,12 +439,15 @@ fn draw_top_positions(f: &mut Frame, area: Rect, app: &App, equity: Decimal) {
         right("P&L %"),
     ])
     .style(theme::dim());
-    let other = if app.top_by_class { "overall" } else { "by class" };
+    let other = if app.top_by_class {
+        "overall"
+    } else {
+        "by class"
+    };
     f.render_widget(
         Table::new(rows, widths).header(header).block(
-            block(title).title_bottom(
-                Line::styled(format!(" c: {other} "), theme::dim()).right_aligned(),
-            ),
+            block(title)
+                .title_bottom(Line::styled(format!(" c: {other} "), theme::dim()).right_aligned()),
         ),
         area,
     );

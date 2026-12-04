@@ -12,8 +12,10 @@ use anyhow::Result;
 use chrono::{Datelike, Days, Local, NaiveDate, NaiveDateTime};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::TableState;
+use rust_decimal::Decimal;
 
 use crate::db::{Db, SERIES_CDI, SERIES_IPCA};
+use crate::domain::calendar;
 use crate::domain::fixed_income::{self, Rates, Valuation};
 use crate::domain::model::*;
 use crate::domain::portfolio::{self, Position, Report};
@@ -72,6 +74,8 @@ pub struct Data {
     pub report: Report,
     /// Parallel to `fis`.
     pub fi_values: Vec<Valuation>,
+    /// Daily closes per ticker, fetched on demand for position charts.
+    pub history: HashMap<String, BTreeMap<NaiveDate, Decimal>>,
 }
 
 impl Data {
@@ -221,6 +225,10 @@ pub struct App {
     pub show_closed: bool,
     /// Dashboard: group the largest positions by class instead of one ranking.
     pub top_by_class: bool,
+    /// Positions: ticker whose detail screen is open.
+    pub detail: Option<String>,
+    /// Positions: show the chart panel under the table.
+    pub show_chart: bool,
     pub txs: ListView,
     pub divs: ListView,
     pub fis: ListView,
@@ -230,6 +238,11 @@ pub struct App {
     pub rates_pending: bool,
     quote_errors: Vec<String>,
     last_refresh: Option<Instant>,
+    history_pending: HashSet<String>,
+    /// When history was last requested per ticker, so a gap the source cannot fill
+    /// (holidays, tickers listed after the first trade) is not re-requested every tick.
+    history_requested: HashMap<String, Instant>,
+    history_errors: HashMap<String, String>,
 }
 
 fn today() -> NaiveDate {
@@ -300,6 +313,8 @@ impl App {
             pos_sort: PosSort::Value,
             show_closed: false,
             top_by_class: false,
+            detail: None,
+            show_chart: false,
             txs: ListView::default(),
             divs: ListView::default(),
             fis: ListView::default(),
@@ -308,6 +323,9 @@ impl App {
             rates_pending: false,
             quote_errors: Vec::new(),
             last_refresh: None,
+            history_pending: HashSet::new(),
+            history_requested: HashMap::new(),
+            history_errors: HashMap::new(),
         };
         app.reload()?;
         Ok(app)
@@ -322,6 +340,7 @@ impl App {
         self.data.fis = self.db.fixed_income()?;
         self.data.quotes = self.db.quotes()?;
         self.data.rates = self.db.rates()?;
+        self.data.history = self.db.price_history()?;
         self.recompute();
         Ok(())
     }
@@ -506,19 +525,124 @@ impl App {
                     self.error(format!("Could not fetch {name} rates: {error}"));
                 }
                 Update::RatesDone => self.rates_pending = false,
+                Update::History { ticker, points } => {
+                    self.history_pending.remove(&ticker);
+                    self.history_errors.remove(&ticker);
+                    if let Err(e) = self.db.save_price_history(&ticker, &points) {
+                        self.error(format!("saving price history: {e:#}"));
+                    }
+                    self.data.history.entry(ticker).or_default().extend(points);
+                }
+                Update::HistoryFailed { ticker, error } => {
+                    self.history_pending.remove(&ticker);
+                    self.history_errors.insert(ticker, error);
+                }
             }
         }
         if changed {
             self.recompute();
         }
+        self.ensure_history();
         if self.last_refresh.is_none_or(|t| t.elapsed() > AUTO_REFRESH) {
             self.refresh_market();
         }
     }
 
+    // ---- position history ---------------------------------------------------------------
+
+    /// The ticker whose chart is on screen, if any.
+    pub fn chart_ticker(&self) -> Option<String> {
+        if self.tab != Tab::Positions {
+            return None;
+        }
+        self.detail
+            .clone()
+            .or_else(|| self.show_chart.then(|| self.selected_position()).flatten())
+    }
+
+    fn selected_position(&self) -> Option<String> {
+        self.positions
+            .selected()
+            .and_then(|i| self.visible_positions().get(i).map(|p| p.ticker.clone()))
+    }
+
+    /// Requests the daily closes the on-screen chart is missing, at most once per refresh period.
+    fn ensure_history(&mut self) {
+        let Some(ticker) = self.chart_ticker() else {
+            return;
+        };
+        if self.history_pending.contains(&ticker)
+            || self
+                .history_requested
+                .get(&ticker)
+                .is_some_and(|t| t.elapsed() < AUTO_REFRESH)
+        {
+            return;
+        }
+        let Some(first) = self
+            .data
+            .txs
+            .iter()
+            .filter(|t| t.ticker == ticker)
+            .map(|t| t.date)
+            .min()
+        else {
+            return;
+        };
+        let today = today();
+        let mut last_session = today - Days::new(1);
+        while !calendar::is_business_day(last_session) {
+            last_session = last_session - Days::new(1);
+        }
+        let cache = self.data.history.get(&ticker);
+        let from = match cache.and_then(|c| Some((*c.first_key_value()?.0, *c.last_key_value()?.0)))
+        {
+            // Starts within a week of the first trade: only the tail is missing.
+            Some((lo, hi)) if lo <= first + Days::new(7) => {
+                if hi >= last_session {
+                    return;
+                }
+                hi + Days::new(1)
+            }
+            _ => first,
+        };
+        if from >= today {
+            return;
+        }
+        self.history_requested
+            .insert(ticker.clone(), Instant::now());
+        self.history_pending.insert(ticker.clone());
+        self.market.request(Request::History { ticker, from });
+    }
+
+    /// Invested vs. value per day, ending with today's quote.
+    pub fn position_timeline(&self, ticker: &str) -> Vec<portfolio::Point> {
+        let mut closes = self.data.history.get(ticker).cloned().unwrap_or_default();
+        if let Some(q) = self.data.quotes.get(ticker) {
+            let day = q.fetched_at.date();
+            if closes.last_key_value().is_none_or(|(d, _)| *d < day) {
+                closes.insert(day, q.price);
+            }
+        }
+        portfolio::timeline(ticker, &self.data.txs, &closes)
+    }
+
+    /// (still loading, last error) for a ticker's price history.
+    pub fn history_status(&self, ticker: &str) -> (bool, Option<&str>) {
+        (
+            self.history_pending.contains(ticker),
+            self.history_errors.get(ticker).map(String::as_str),
+        )
+    }
+
     // ---- input --------------------------------------------------------------------------
 
     pub fn on_key(&mut self, key: KeyEvent) {
+        self.handle_key(key);
+        self.ensure_history();
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.running = false;
             return;
@@ -571,6 +695,66 @@ impl App {
         }
     }
 
+    /// Keys on the position detail screen.
+    fn detail_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc | KeyCode::Backspace => self.detail = None,
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') => {
+                // Step through positions in table order, keeping the table selection in sync.
+                let tickers: Vec<String> = self
+                    .visible_positions()
+                    .iter()
+                    .map(|p| p.ticker.clone())
+                    .collect();
+                let cur = self
+                    .detail
+                    .as_ref()
+                    .and_then(|t| tickers.iter().position(|x| x == t))
+                    .unwrap_or(0);
+                let next = if matches!(code, KeyCode::Left | KeyCode::Char('h')) {
+                    cur.saturating_sub(1)
+                } else {
+                    (cur + 1).min(tickers.len().saturating_sub(1))
+                };
+                if let Some(t) = tickers.get(next) {
+                    self.positions.state.select(Some(next));
+                    self.detail = Some(t.clone());
+                }
+            }
+            _ => {
+                let ticker = self.detail.clone();
+                self.position_action(code, ticker);
+            }
+        }
+    }
+
+    /// Actions shared by the positions table and the detail screen.
+    fn position_action(&mut self, code: KeyCode, ticker: Option<String>) {
+        match code {
+            KeyCode::Char('a') => self.new_transaction(ticker.as_deref().unwrap_or("")),
+            KeyCode::Char('v') => {
+                self.modal = Some(Modal::Form(forms::dividend_form(
+                    None,
+                    ticker.as_deref().unwrap_or(""),
+                )))
+            }
+            KeyCode::Char('e') => {
+                if let Some(a) = ticker.and_then(|t| self.data.asset(&t).cloned()) {
+                    self.modal = Some(Modal::Form(forms::asset_form(&a)));
+                }
+            }
+            KeyCode::Char('t') => {
+                if let Some(t) = ticker {
+                    self.txs.filter = t;
+                    self.txs.state.select(Some(0));
+                    self.tab = Tab::Transactions;
+                    self.recompute();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn filter_view(&mut self) -> Option<&mut ListView> {
         match self.tab {
             Tab::Transactions => Some(&mut self.txs),
@@ -587,15 +771,13 @@ impl App {
                     self.top_by_class = !self.top_by_class;
                 }
             }
+            Tab::Positions if self.detail.is_some() => self.detail_key(code),
             Tab::Positions => {
                 let len = self.visible_positions().len();
                 if self.positions.navigate(code, len) {
                     return;
                 }
-                let selected = self
-                    .positions
-                    .selected()
-                    .and_then(|i| self.visible_positions().get(i).map(|p| p.ticker.clone()));
+                let selected = self.selected_position();
                 match code {
                     KeyCode::Char('s') => {
                         self.pos_sort = self.pos_sort.next();
@@ -605,28 +787,10 @@ impl App {
                         self.show_closed = !self.show_closed;
                         self.recompute();
                     }
+                    KeyCode::Char('c') => self.show_chart = !self.show_chart,
                     KeyCode::Char('w') => self.show_warnings(),
-                    KeyCode::Char('a') => self.new_transaction(selected.as_deref().unwrap_or("")),
-                    KeyCode::Char('v') => {
-                        self.modal = Some(Modal::Form(forms::dividend_form(
-                            None,
-                            selected.as_deref().unwrap_or(""),
-                        )))
-                    }
-                    KeyCode::Char('e') => {
-                        if let Some(a) = selected.and_then(|t| self.data.asset(&t).cloned()) {
-                            self.modal = Some(Modal::Form(forms::asset_form(&a)));
-                        }
-                    }
-                    KeyCode::Enter => {
-                        if let Some(t) = selected {
-                            self.txs.filter = t;
-                            self.txs.state.select(Some(0));
-                            self.tab = Tab::Transactions;
-                            self.recompute();
-                        }
-                    }
-                    _ => {}
+                    KeyCode::Enter => self.detail = selected,
+                    _ => self.position_action(code, selected),
                 }
             }
             Tab::Transactions => {
@@ -1058,9 +1222,11 @@ fn help(db_path: &Path) -> Modal {
         "  c  largest positions: overall ranking / grouped by class",
         "",
         "Positions",
-        "  Enter  show transactions of the ticker      a  add transaction",
+        "  Enter  details: chart, stats, transactions  c  chart panel under the table",
+        "  t  show transactions of the ticker          a  add transaction",
         "  v  add dividend   e  edit asset class/name   s  change sort",
         "  z  show/hide closed positions               w  data warnings",
+        "  In details: ←→ previous/next position, Esc back",
         "",
         "Import",
         "  Enter  type the path to a B3 export (.xlsx or .csv), Tab completes",

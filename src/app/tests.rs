@@ -8,6 +8,7 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::*;
+use crate::domain::calendar;
 
 struct Harness {
     app: App,
@@ -79,11 +80,46 @@ impl Harness {
         let d = |s: &str| s.parse::<Decimal>().unwrap();
         let date = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
         let positions = [
-            ("PETR4", AssetClass::Stock, "2025-01-10", "300", "30", "41.79"),
-            ("ITSA4", AssetClass::Stock, "2025-03-05", "1000", "9.8", "11.2"),
-            ("HGLG11", AssetClass::Fii, "2025-02-01", "90", "160", "158.2"),
-            ("MXRF11", AssetClass::Fii, "2025-06-01", "1200", "10.1", "10.5"),
-            ("BOVA11", AssetClass::Etf, "2025-04-15", "80", "125", "133.0"),
+            (
+                "PETR4",
+                AssetClass::Stock,
+                "2025-01-10",
+                "300",
+                "30",
+                "41.79",
+            ),
+            (
+                "ITSA4",
+                AssetClass::Stock,
+                "2025-03-05",
+                "1000",
+                "9.8",
+                "11.2",
+            ),
+            (
+                "HGLG11",
+                AssetClass::Fii,
+                "2025-02-01",
+                "90",
+                "160",
+                "158.2",
+            ),
+            (
+                "MXRF11",
+                AssetClass::Fii,
+                "2025-06-01",
+                "1200",
+                "10.1",
+                "10.5",
+            ),
+            (
+                "BOVA11",
+                AssetClass::Etf,
+                "2025-04-15",
+                "80",
+                "125",
+                "133.0",
+            ),
         ];
         for (ticker, class, day, qty, price, last) in positions {
             let t = Transaction {
@@ -99,6 +135,26 @@ impl Harness {
                 import_hash: None,
             };
             self.app.db.save_transaction(&t, class).unwrap();
+            // Daily closes drifting linearly from the buy price to the quote, through yesterday,
+            // so charts have history and nothing is fetched.
+            let (start, end) = (d(price), d(last));
+            let days: Vec<NaiveDate> = date(day)
+                .iter_days()
+                .take_while(|x| *x < Local::now().date_naive())
+                .filter(|x| calendar::is_business_day(*x))
+                .collect();
+            let n = Decimal::from(days.len().max(1));
+            let closes: Vec<_> = days
+                .iter()
+                .enumerate()
+                .map(|(i, x)| {
+                    (
+                        *x,
+                        (start + (end - start) * Decimal::from(i) / n).round_dp(2),
+                    )
+                })
+                .collect();
+            self.app.db.save_price_history(ticker, &closes).unwrap();
             self.app
                 .db
                 .save_quote(&Quote {
@@ -210,7 +266,9 @@ fn dashboard_largest_positions_by_class() {
     h.seed();
     h.key(KeyCode::Char('c'));
     let s = h.screen();
-    let s = &s[s.find("Largest positions · by class").expect("grouped title")..];
+    let s = &s[s
+        .find("Largest positions · by class")
+        .expect("grouped title")..];
     // Group headers carry the class total; items sit under their class.
     let fii = s.find("■ FII").unwrap();
     let hglg = s.find("  HGLG11").unwrap();
@@ -235,6 +293,59 @@ fn positions_sort_by_class() {
         .collect();
     assert_eq!(order, ["PETR4", "ITSA4", "HGLG11", "MXRF11", "BOVA11"]);
     assert!(h.screen().contains("sorted by class"));
+}
+
+#[test]
+fn position_detail_screen() {
+    let mut h = Harness::new();
+    h.seed();
+    h.key(KeyCode::Char('2')).key(KeyCode::Enter);
+    assert_eq!(
+        h.app.detail.as_deref(),
+        Some("HGLG11"),
+        "largest position first"
+    );
+    let s = h.screen();
+    assert!(s.contains("HGLG11 · invested vs. value"));
+    assert!(s.contains("Invested R$ 14.400,00"));
+    assert!(s.contains("Value R$ 14.238,00"));
+    assert!(s.contains("since 01/02/2025"));
+    assert!(s.contains("Transactions · 1"));
+    assert!(s.contains("avg price R$ 160,00"));
+    assert!(
+        h.app.history_pending.is_empty(),
+        "seeded history needs no fetch"
+    );
+
+    h.key(KeyCode::Right);
+    assert_eq!(h.app.detail.as_deref(), Some("MXRF11"));
+    assert_eq!(
+        h.app.positions.selected(),
+        Some(1),
+        "table selection follows"
+    );
+    h.key(KeyCode::Char('t'));
+    assert_eq!(h.app.tab, Tab::Transactions);
+    assert_eq!(h.app.txs.filter, "MXRF11");
+    h.key(KeyCode::Char('2')).key(KeyCode::Esc);
+    assert!(h.app.detail.is_none());
+}
+
+#[test]
+fn position_chart_panel() {
+    let mut h = Harness::new();
+    h.seed();
+    h.key(KeyCode::Char('2')).key(KeyCode::Char('c'));
+    let s = h.screen();
+    assert!(s.contains("Positions · 5 open"), "table stays on top");
+    assert!(s.contains("HGLG11 · invested vs. value"));
+    h.key(KeyCode::Down);
+    assert!(
+        h.screen().contains("MXRF11 · invested vs. value"),
+        "follows selection"
+    );
+    h.key(KeyCode::Char('c'));
+    assert!(!h.screen().contains("invested vs. value"));
 }
 
 #[test]
@@ -326,6 +437,17 @@ fn live_market_data() {
         h.app.tick();
     }
     assert!(!h.app.quotes_pending && !h.app.rates_pending, "timed out");
+
+    // Opening the detail screen fetches daily closes since the first trade.
+    h.key(KeyCode::Char('2')).key(KeyCode::Enter);
+    while h.app.history_status("PETR4").0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+        h.app.tick();
+    }
+    let history = h.app.data.history.get("PETR4").expect("PETR4 history");
+    assert!(history.len() > 100, "daily closes since Jan/2026");
+    h.screen();
+    h.key(KeyCode::Esc);
 
     let q = h.app.data.quotes.get("PETR4").expect("PETR4 quote");
     assert!(q.price > rust_decimal::Decimal::ZERO);

@@ -1,6 +1,7 @@
 //! Rendering. Every function here reads `App` state and draws; no state changes except table
 //! scroll offsets, which ratatui keeps in `TableState`.
 
+mod chart;
 mod dashboard;
 mod dividends;
 mod fixed_income;
@@ -103,8 +104,11 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let hints = match app.tab {
         Tab::Dashboard => "c positions by class/overall · r refresh · ? help · q quit",
+        Tab::Positions if app.detail.is_some() => {
+            "Esc back · ←→ previous/next · t all transactions · a add tx · v add dividend · e edit asset · ? help"
+        }
         Tab::Positions => {
-            "↵ transactions · a add tx · v add dividend · e edit asset · s sort · z closed · w warnings · ? help"
+            "↵ details · c chart · t transactions · a add tx · v add dividend · e edit asset · s sort · z closed · w warnings"
         }
         Tab::Transactions | Tab::Dividends => {
             "a add · e edit · d delete · / filter · Esc clear filter · ? help"
