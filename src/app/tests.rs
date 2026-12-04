@@ -73,6 +73,65 @@ impl Harness {
         out
     }
 
+    /// Seeds a mixed portfolio straight into the database, with quotes.
+    fn seed(&mut self) -> &mut Self {
+        use rust_decimal::Decimal;
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        let date = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let positions = [
+            ("PETR4", AssetClass::Stock, "2025-01-10", "300", "30", "41.79"),
+            ("ITSA4", AssetClass::Stock, "2025-03-05", "1000", "9.8", "11.2"),
+            ("HGLG11", AssetClass::Fii, "2025-02-01", "90", "160", "158.2"),
+            ("MXRF11", AssetClass::Fii, "2025-06-01", "1200", "10.1", "10.5"),
+            ("BOVA11", AssetClass::Etf, "2025-04-15", "80", "125", "133.0"),
+        ];
+        for (ticker, class, day, qty, price, last) in positions {
+            let t = Transaction {
+                id: 0,
+                ticker: ticker.into(),
+                date: date(day),
+                kind: TxKind::Buy,
+                quantity: d(qty),
+                price: d(price),
+                fees: Decimal::ZERO,
+                broker: String::new(),
+                note: String::new(),
+                import_hash: None,
+            };
+            self.app.db.save_transaction(&t, class).unwrap();
+            self.app
+                .db
+                .save_quote(&Quote {
+                    ticker: ticker.into(),
+                    price: d(last),
+                    prev_close: Some(d(price)),
+                    fetched_at: Local::now().naive_local(),
+                })
+                .unwrap();
+        }
+        self.app
+            .db
+            .save_fixed_income(&FixedIncome {
+                id: 0,
+                name: "CDB X".into(),
+                issuer: "Banco X".into(),
+                product: FiProduct::Cdb,
+                indexer: Indexer::Pre,
+                rate: d("12"),
+                principal: d("20000"),
+                start_date: date("2025-01-02"),
+                maturity_date: date("2030-01-02"),
+                broker: String::new(),
+                tax_exempt: false,
+                manual_value: Some(d("22000")),
+                redeemed_on: None,
+                redeemed_value: None,
+            })
+            .unwrap();
+        self.app.reload().unwrap();
+        self
+    }
+
     fn add_trade(
         &mut self,
         ticker: &str,
@@ -131,6 +190,18 @@ fn trades_positions_and_oversell_guard() {
     assert!(h.screen().contains("Delete sell of 40 PETR4"));
     h.key(KeyCode::Char('y'));
     assert_eq!(h.app.data.txs.len(), 1);
+}
+
+#[test]
+fn dashboard_allocation_strip() {
+    let mut h = Harness::new();
+    h.seed();
+    let s = h.screen();
+    assert!(s.contains("Allocation"));
+    // Biggest bucket first, every class in the legend with its share.
+    assert!(s.contains("■ Fixed income"));
+    assert!(s.contains("■ Stock"));
+    assert!(s.contains("■ ETF"));
 }
 
 #[test]

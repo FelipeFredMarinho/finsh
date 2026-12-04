@@ -39,3 +39,18 @@ pub fn pnl(d: Option<Decimal>) -> Style {
         _ => Style::new(),
     }
 }
+
+/// One color per allocation bucket, shared by the dashboard strip and class headers.
+pub fn class_color(class: crate::domain::model::AssetClass) -> Color {
+    use crate::domain::model::AssetClass::*;
+    match class {
+        Stock => Color::Blue,
+        Fii => Color::Magenta,
+        Etf => Color::Cyan,
+        Bdr => Color::Yellow,
+    }
+}
+
+pub fn fixed_income_color() -> Color {
+    Color::Green
+}
