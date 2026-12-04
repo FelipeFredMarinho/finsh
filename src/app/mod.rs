@@ -1,0 +1,1059 @@
+//! Application state and input handling. Rendering lives in `crate::ui`.
+
+mod forms;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use chrono::{Datelike, Days, Local, NaiveDate, NaiveDateTime};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::TableState;
+
+use crate::db::{Db, SERIES_CDI, SERIES_IPCA};
+use crate::domain::fixed_income::{self, Rates, Valuation};
+use crate::domain::model::*;
+use crate::domain::portfolio::{self, Position, Report};
+use crate::import::b3;
+use crate::market::{Market, Request, Update};
+use crate::ui::form::{Form, Outcome, Target};
+
+const AUTO_REFRESH: Duration = Duration::from_secs(15 * 60);
+const STATUS_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Dashboard,
+    Positions,
+    Transactions,
+    Dividends,
+    FixedIncome,
+    Import,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 6] = [
+        Tab::Dashboard,
+        Tab::Positions,
+        Tab::Transactions,
+        Tab::Dividends,
+        Tab::FixedIncome,
+        Tab::Import,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Dashboard => "Dashboard",
+            Tab::Positions => "Positions",
+            Tab::Transactions => "Transactions",
+            Tab::Dividends => "Dividends",
+            Tab::FixedIncome => "Fixed income",
+            Tab::Import => "Import",
+        }
+    }
+
+    fn index(self) -> usize {
+        Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
+}
+
+/// Everything loaded from the database plus derived numbers.
+#[derive(Default)]
+pub struct Data {
+    pub assets: Vec<Asset>,
+    pub txs: Vec<Transaction>,
+    pub divs: Vec<Dividend>,
+    pub fis: Vec<FixedIncome>,
+    pub quotes: HashMap<String, Quote>,
+    pub rates: Rates,
+    pub report: Report,
+    /// Parallel to `fis`.
+    pub fi_values: Vec<Valuation>,
+}
+
+impl Data {
+    pub fn asset(&self, ticker: &str) -> Option<&Asset> {
+        self.assets.iter().find(|a| a.ticker == ticker)
+    }
+
+    pub fn last_quote_at(&self) -> Option<NaiveDateTime> {
+        self.quotes.values().map(|q| q.fetched_at).max()
+    }
+}
+
+/// Selection + ticker filter for a table.
+#[derive(Default)]
+pub struct ListView {
+    pub state: TableState,
+    pub filter: String,
+    pub editing: bool,
+}
+
+impl ListView {
+    pub fn selected(&self) -> Option<usize> {
+        self.state.selected()
+    }
+
+    fn clamp(&mut self, len: usize) {
+        let sel = match len {
+            0 => None,
+            n => Some(self.state.selected().unwrap_or(0).min(n - 1)),
+        };
+        self.state.select(sel);
+    }
+
+    fn move_by(&mut self, delta: isize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let cur = self.state.selected().unwrap_or(0) as isize;
+        self.state
+            .select(Some((cur + delta).clamp(0, len as isize - 1) as usize));
+    }
+
+    fn matches(&self, ticker: &str) -> bool {
+        self.filter.is_empty() || ticker.contains(&self.filter.to_uppercase())
+    }
+
+    /// Handles navigation keys; returns false if the key was not one.
+    fn navigate(&mut self, key: KeyCode, len: usize) -> bool {
+        match key {
+            KeyCode::Down | KeyCode::Char('j') => self.move_by(1, len),
+            KeyCode::Up | KeyCode::Char('k') => self.move_by(-1, len),
+            KeyCode::PageDown => self.move_by(15, len),
+            KeyCode::PageUp => self.move_by(-15, len),
+            KeyCode::Home | KeyCode::Char('g') => self.move_by(-(len as isize), len),
+            KeyCode::End | KeyCode::Char('G') => self.move_by(len as isize, len),
+            _ => return false,
+        }
+        true
+    }
+}
+
+pub enum Delete {
+    Transaction(i64),
+    Dividend(i64),
+    FixedIncome(i64),
+}
+
+pub enum Modal {
+    Form(Form),
+    Confirm { message: String, action: Delete },
+    Message { title: String, lines: Vec<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PosSort {
+    Value,
+    Ticker,
+    PnlPct,
+    DayPct,
+}
+
+impl PosSort {
+    fn next(self) -> PosSort {
+        match self {
+            PosSort::Value => PosSort::Ticker,
+            PosSort::Ticker => PosSort::PnlPct,
+            PosSort::PnlPct => PosSort::DayPct,
+            PosSort::DayPct => PosSort::Value,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PosSort::Value => "value",
+            PosSort::Ticker => "ticker",
+            PosSort::PnlPct => "P&L %",
+            PosSort::DayPct => "day %",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Ok,
+    Error,
+}
+
+pub struct Status {
+    pub text: String,
+    pub level: Level,
+    at: Instant,
+}
+
+pub struct Preview {
+    pub path: PathBuf,
+    pub kind: b3::ExportKind,
+    pub txs: Vec<Transaction>,
+    pub divs: Vec<Dividend>,
+    pub duplicates: usize,
+    pub skipped: BTreeMap<String, usize>,
+    pub view: ListView,
+}
+
+#[derive(Default)]
+pub struct ImportView {
+    pub path: String,
+    pub editing: bool,
+    pub preview: Option<Preview>,
+}
+
+pub struct App {
+    db: Db,
+    market: Market,
+    db_path: PathBuf,
+    pub data: Data,
+    pub tab: Tab,
+    pub running: bool,
+    pub modal: Option<Modal>,
+    status: Option<Status>,
+
+    pub positions: ListView,
+    pub pos_sort: PosSort,
+    pub show_closed: bool,
+    pub txs: ListView,
+    pub divs: ListView,
+    pub fis: ListView,
+    pub import: ImportView,
+
+    pub quotes_pending: bool,
+    pub rates_pending: bool,
+    quote_errors: Vec<String>,
+    last_refresh: Option<Instant>,
+}
+
+fn today() -> NaiveDate {
+    Local::now().date_naive()
+}
+
+fn expand_tilde(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(p),
+    }
+}
+
+/// Completes a filesystem path as far as it is unambiguous.
+fn complete_path(input: &str) -> Option<String> {
+    let expanded = expand_tilde(input);
+    let (dir, prefix) = if input.ends_with('/') {
+        (expanded.clone(), String::new())
+    } else {
+        let parent = expanded.parent().map(Path::to_path_buf).unwrap_or_default();
+        let name = expanded.file_name()?.to_string_lossy().into_owned();
+        (
+            if parent.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                parent
+            },
+            name,
+        )
+    };
+    let mut matches: Vec<(String, bool)> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name.starts_with(&prefix) && !name.starts_with('.'))
+                .then(|| (name, e.file_type().is_ok_and(|t| t.is_dir())))
+        })
+        .collect();
+    matches.sort();
+    let first = matches.first()?;
+    let common = matches.iter().fold(first.0.clone(), |acc, (n, _)| {
+        acc.chars()
+            .zip(n.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a)
+            .collect()
+    });
+    let mut completed = common[prefix.len()..].to_string();
+    if matches.len() == 1 && first.1 {
+        completed.push('/');
+    }
+    Some(format!("{input}{completed}"))
+}
+
+impl App {
+    pub fn new(db: Db, db_path: PathBuf, market: Market) -> Result<App> {
+        let mut app = App {
+            db,
+            market,
+            db_path,
+            data: Data::default(),
+            tab: Tab::Dashboard,
+            running: true,
+            modal: None,
+            status: None,
+            positions: ListView::default(),
+            pos_sort: PosSort::Value,
+            show_closed: false,
+            txs: ListView::default(),
+            divs: ListView::default(),
+            fis: ListView::default(),
+            import: ImportView::default(),
+            quotes_pending: false,
+            rates_pending: false,
+            quote_errors: Vec::new(),
+            last_refresh: None,
+        };
+        app.reload()?;
+        Ok(app)
+    }
+
+    // ---- data ---------------------------------------------------------------------------
+
+    pub fn reload(&mut self) -> Result<()> {
+        self.data.assets = self.db.assets()?;
+        self.data.txs = self.db.transactions()?;
+        self.data.divs = self.db.dividends()?;
+        self.data.fis = self.db.fixed_income()?;
+        self.data.quotes = self.db.quotes()?;
+        self.data.rates = self.db.rates()?;
+        self.recompute();
+        Ok(())
+    }
+
+    fn recompute(&mut self) {
+        let d = &mut self.data;
+        d.report = portfolio::compute(&d.assets, &d.txs, &d.divs, &d.quotes);
+        let today = today();
+        d.fi_values = d
+            .fis
+            .iter()
+            .map(|f| fixed_income::value(f, &d.rates, today))
+            .collect();
+        let (np, nt, nd, nf) = (
+            self.visible_positions().len(),
+            self.visible_txs().len(),
+            self.visible_divs().len(),
+            self.data.fis.len(),
+        );
+        self.positions.clamp(np);
+        self.txs.clamp(nt);
+        self.divs.clamp(nd);
+        self.fis.clamp(nf);
+    }
+
+    pub fn visible_positions(&self) -> Vec<&Position> {
+        let mut v: Vec<&Position> = self
+            .data
+            .report
+            .positions
+            .iter()
+            .filter(|p| self.show_closed || p.is_open())
+            .collect();
+        let desc = |a: Option<rust_decimal::Decimal>, b: Option<rust_decimal::Decimal>| b.cmp(&a);
+        match self.pos_sort {
+            PosSort::Ticker => {}
+            PosSort::Value => v.sort_by_key(|p| std::cmp::Reverse(p.market_value())),
+            PosSort::PnlPct => v.sort_by(|a, b| desc(a.unrealized_pct(), b.unrealized_pct())),
+            PosSort::DayPct => v.sort_by(|a, b| desc(a.day_change_pct(), b.day_change_pct())),
+        }
+        v
+    }
+
+    pub fn visible_txs(&self) -> Vec<&Transaction> {
+        self.data
+            .txs
+            .iter()
+            .filter(|t| self.txs.matches(&t.ticker))
+            .collect()
+    }
+
+    pub fn visible_divs(&self) -> Vec<&Dividend> {
+        self.data
+            .divs
+            .iter()
+            .filter(|d| self.divs.matches(&d.ticker))
+            .collect()
+    }
+
+    // ---- status -------------------------------------------------------------------------
+
+    fn set_status(&mut self, level: Level, text: impl Into<String>) {
+        self.status = Some(Status {
+            text: text.into(),
+            level,
+            at: Instant::now(),
+        });
+    }
+
+    fn ok(&mut self, text: impl Into<String>) {
+        self.set_status(Level::Ok, text);
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.set_status(Level::Error, text);
+    }
+
+    pub fn status(&self) -> Option<&Status> {
+        self.status
+            .as_ref()
+            .filter(|s| s.at.elapsed() < STATUS_TTL || s.level == Level::Error)
+    }
+
+    // ---- market data --------------------------------------------------------------------
+
+    /// Asks the worker for quotes of open positions and for any missing CDI/IPCA history.
+    pub fn refresh_market(&mut self) {
+        self.last_refresh = Some(Instant::now());
+        let tickers: Vec<String> = self.data.report.open().map(|p| p.ticker.clone()).collect();
+        if !tickers.is_empty() && !self.quotes_pending {
+            self.quotes_pending = true;
+            self.quote_errors.clear();
+            self.market.request(Request::Quotes(tickers));
+        }
+
+        let today = today();
+        let mut wanted = Vec::new();
+        for (series, indexer) in [(SERIES_CDI, Indexer::Cdi), (SERIES_IPCA, Indexer::Ipca)] {
+            let earliest = self
+                .data
+                .fis
+                .iter()
+                .filter(|f| {
+                    f.indexer == indexer && f.redeemed_on.is_none() && f.manual_value.is_none()
+                })
+                .map(|f| f.start_date)
+                .min();
+            let Some(mut start) = earliest else { continue };
+            if indexer == Indexer::Ipca {
+                start = start.with_day(1).unwrap_or(start);
+            }
+            let cache = if indexer == Indexer::Cdi {
+                &self.data.rates.cdi
+            } else {
+                &self.data.rates.ipca
+            };
+            // A cache that starts within a week of `start` covers it (weekends/holidays have no CDI).
+            let from = match (cache.first_key_value(), cache.last_key_value()) {
+                (Some((first, _)), Some((last, _))) if *first <= start + Days::new(7) => {
+                    *last + Days::new(1)
+                }
+                _ => start,
+            };
+            if from <= today {
+                wanted.push((series, from));
+            }
+        }
+        if !wanted.is_empty() && !self.rates_pending {
+            self.rates_pending = true;
+            self.market.request(Request::Rates(wanted));
+        }
+    }
+
+    /// Called every loop iteration: applies worker results and triggers periodic refreshes.
+    pub fn tick(&mut self) {
+        let mut changed = false;
+        while let Ok(update) = self.market.updates.try_recv() {
+            changed = true;
+            match update {
+                Update::Quote(q) => {
+                    if let Err(e) = self.db.save_quote(&q) {
+                        self.error(format!("saving quote: {e:#}"));
+                    }
+                    self.data.quotes.insert(q.ticker.clone(), q);
+                }
+                Update::QuoteFailed { ticker, error } => {
+                    self.quote_errors.push(format!("{ticker}: {error}"))
+                }
+                Update::QuotesDone { ok, failed } => {
+                    self.quotes_pending = false;
+                    if failed == 0 {
+                        self.ok(format!(
+                            "Updated {ok} quote{}",
+                            if ok == 1 { "" } else { "s" }
+                        ));
+                    } else {
+                        self.error(format!(
+                            "{failed} of {} quotes failed — {}",
+                            ok + failed,
+                            self.quote_errors.join("; ")
+                        ));
+                    }
+                }
+                Update::Rates { series, points } => {
+                    if let Err(e) = self.db.save_rates(series, &points) {
+                        self.error(format!("saving rates: {e:#}"));
+                    }
+                    let target = if series == SERIES_CDI {
+                        &mut self.data.rates.cdi
+                    } else {
+                        &mut self.data.rates.ipca
+                    };
+                    target.extend(points);
+                }
+                Update::RatesFailed { series, error } => {
+                    let name = if series == SERIES_CDI { "CDI" } else { "IPCA" };
+                    self.error(format!("Could not fetch {name} rates: {error}"));
+                }
+                Update::RatesDone => self.rates_pending = false,
+            }
+        }
+        if changed {
+            self.recompute();
+        }
+        if self.last_refresh.is_none_or(|t| t.elapsed() > AUTO_REFRESH) {
+            self.refresh_market();
+        }
+    }
+
+    // ---- input --------------------------------------------------------------------------
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.running = false;
+            return;
+        }
+        if let Some(modal) = self.modal.take() {
+            self.modal_key(modal, key);
+            return;
+        }
+        if let Some(view) = self.filter_view()
+            && view.editing
+        {
+            match key.code {
+                KeyCode::Enter => view.editing = false,
+                KeyCode::Esc => {
+                    view.editing = false;
+                    view.filter.clear();
+                }
+                KeyCode::Backspace => {
+                    view.filter.pop();
+                }
+                KeyCode::Char(c) if c.is_ascii_alphanumeric() => {
+                    view.filter.push(c.to_ascii_uppercase())
+                }
+                _ => {}
+            }
+            view.state.select(Some(0));
+            self.recompute();
+            return;
+        }
+        if self.tab == Tab::Import && self.import.editing {
+            self.import_input_key(key);
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('q') => self.running = false,
+            KeyCode::Char('?') => self.modal = Some(help(&self.db_path)),
+            KeyCode::Char(c @ '1'..='6') => self.tab = Tab::ALL[c as usize - '1' as usize],
+            KeyCode::Tab => self.tab = Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()],
+            KeyCode::BackTab => {
+                self.tab = Tab::ALL[(self.tab.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]
+            }
+            KeyCode::Char('r') => {
+                self.refresh_market();
+                if self.quotes_pending || self.rates_pending {
+                    self.set_status(Level::Info, "Refreshing market data…");
+                }
+            }
+            _ => self.tab_key(key),
+        }
+    }
+
+    fn filter_view(&mut self) -> Option<&mut ListView> {
+        match self.tab {
+            Tab::Transactions => Some(&mut self.txs),
+            Tab::Dividends => Some(&mut self.divs),
+            _ => None,
+        }
+    }
+
+    fn tab_key(&mut self, key: KeyEvent) {
+        let code = key.code;
+        match self.tab {
+            Tab::Dashboard => {}
+            Tab::Positions => {
+                let len = self.visible_positions().len();
+                if self.positions.navigate(code, len) {
+                    return;
+                }
+                let selected = self
+                    .positions
+                    .selected()
+                    .and_then(|i| self.visible_positions().get(i).map(|p| p.ticker.clone()));
+                match code {
+                    KeyCode::Char('s') => {
+                        self.pos_sort = self.pos_sort.next();
+                        self.recompute();
+                    }
+                    KeyCode::Char('z') => {
+                        self.show_closed = !self.show_closed;
+                        self.recompute();
+                    }
+                    KeyCode::Char('w') => self.show_warnings(),
+                    KeyCode::Char('a') => self.new_transaction(selected.as_deref().unwrap_or("")),
+                    KeyCode::Char('v') => {
+                        self.modal = Some(Modal::Form(forms::dividend_form(
+                            None,
+                            selected.as_deref().unwrap_or(""),
+                        )))
+                    }
+                    KeyCode::Char('e') => {
+                        if let Some(a) = selected.and_then(|t| self.data.asset(&t).cloned()) {
+                            self.modal = Some(Modal::Form(forms::asset_form(&a)));
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(t) = selected {
+                            self.txs.filter = t;
+                            self.txs.state.select(Some(0));
+                            self.tab = Tab::Transactions;
+                            self.recompute();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Tab::Transactions => {
+                let len = self.visible_txs().len();
+                if self.txs.navigate(code, len) {
+                    return;
+                }
+                let selected = self
+                    .txs
+                    .selected()
+                    .and_then(|i| self.visible_txs().get(i).map(|t| (*t).clone()));
+                match code {
+                    KeyCode::Char('a') => {
+                        let ticker = self.txs.filter.clone();
+                        self.new_transaction(&ticker);
+                    }
+                    KeyCode::Char('e') | KeyCode::Enter => {
+                        if let Some(t) = selected {
+                            let class = self
+                                .data
+                                .asset(&t.ticker)
+                                .map_or(AssetClass::guess(&t.ticker), |a| a.class);
+                            self.modal =
+                                Some(Modal::Form(forms::transaction_form(Some(&t), "", class)));
+                        }
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        if let Some(t) = selected {
+                            self.modal = Some(Modal::Confirm {
+                                message: format!(
+                                    "Delete {} of {} {} on {}?",
+                                    t.kind.label().to_lowercase(),
+                                    crate::num::fmt_qty(t.quantity),
+                                    t.ticker,
+                                    crate::num::fmt_date(t.date)
+                                ),
+                                action: Delete::Transaction(t.id),
+                            });
+                        }
+                    }
+                    KeyCode::Char('/') => self.txs.editing = true,
+                    KeyCode::Esc => {
+                        self.txs.filter.clear();
+                        self.recompute();
+                    }
+                    _ => {}
+                }
+            }
+            Tab::Dividends => {
+                let len = self.visible_divs().len();
+                if self.divs.navigate(code, len) {
+                    return;
+                }
+                let selected = self
+                    .divs
+                    .selected()
+                    .and_then(|i| self.visible_divs().get(i).map(|d| (*d).clone()));
+                match code {
+                    KeyCode::Char('a') => {
+                        self.modal = Some(Modal::Form(forms::dividend_form(
+                            None,
+                            &self.divs.filter.clone(),
+                        )))
+                    }
+                    KeyCode::Char('e') | KeyCode::Enter => {
+                        if let Some(d) = selected {
+                            self.modal = Some(Modal::Form(forms::dividend_form(Some(&d), "")));
+                        }
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        if let Some(d) = selected {
+                            self.modal = Some(Modal::Confirm {
+                                message: format!(
+                                    "Delete {} {} of {} paid on {}?",
+                                    d.ticker,
+                                    d.kind.label(),
+                                    crate::num::fmt_money(d.gross),
+                                    crate::num::fmt_date(d.pay_date)
+                                ),
+                                action: Delete::Dividend(d.id),
+                            });
+                        }
+                    }
+                    KeyCode::Char('/') => self.divs.editing = true,
+                    KeyCode::Esc => {
+                        self.divs.filter.clear();
+                        self.recompute();
+                    }
+                    _ => {}
+                }
+            }
+            Tab::FixedIncome => {
+                let len = self.data.fis.len();
+                if self.fis.navigate(code, len) {
+                    return;
+                }
+                let selected = self
+                    .fis
+                    .selected()
+                    .and_then(|i| self.data.fis.get(i).cloned());
+                match code {
+                    KeyCode::Char('a') => {
+                        self.modal = Some(Modal::Form(forms::fixed_income_form(None)))
+                    }
+                    KeyCode::Char('e') | KeyCode::Enter => {
+                        if let Some(f) = selected {
+                            let mut form = forms::fixed_income_form(Some(&f));
+                            forms::sync_fixed_income_form(&mut form);
+                            self.modal = Some(Modal::Form(form));
+                        }
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete => {
+                        if let Some(f) = selected {
+                            self.modal = Some(Modal::Confirm {
+                                message: format!("Delete {}?", f.name),
+                                action: Delete::FixedIncome(f.id),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Tab::Import => match (&mut self.import.preview, code) {
+                (Some(_), KeyCode::Enter | KeyCode::Char('c')) => self.commit_import(),
+                (Some(_), KeyCode::Esc) => self.import.preview = None,
+                (Some(p), _) => {
+                    let len = p.txs.len() + p.divs.len();
+                    p.view.navigate(code, len);
+                }
+                (None, KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('i')) => {
+                    self.import.editing = true
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn new_transaction(&mut self, ticker: &str) {
+        let class = self
+            .data
+            .asset(ticker)
+            .map_or(AssetClass::guess(ticker), |a| a.class);
+        self.modal = Some(Modal::Form(forms::transaction_form(None, ticker, class)));
+    }
+
+    fn show_warnings(&mut self) {
+        let lines = if self.data.report.warnings.is_empty() {
+            vec!["No problems found in your history.".to_string()]
+        } else {
+            self.data.report.warnings.clone()
+        };
+        self.modal = Some(Modal::Message {
+            title: "Data warnings".into(),
+            lines,
+        });
+    }
+
+    fn modal_key(&mut self, modal: Modal, key: KeyEvent) {
+        match modal {
+            Modal::Form(mut form) => {
+                let before = form.clone();
+                match form.handle_key(key) {
+                    Outcome::Cancel => {}
+                    Outcome::Continue => {
+                        self.sync_form(&before, &mut form);
+                        self.modal = Some(Modal::Form(form));
+                    }
+                    Outcome::Submit => match self.submit_form(&form) {
+                        Ok(msg) => {
+                            if let Err(e) = self.reload() {
+                                self.error(format!("{e:#}"));
+                            } else {
+                                self.ok(msg);
+                            }
+                            // Fetch a price for a ticker we have never quoted.
+                            if self
+                                .data
+                                .report
+                                .open()
+                                .any(|p| !self.data.quotes.contains_key(&p.ticker))
+                            {
+                                self.refresh_market();
+                            }
+                        }
+                        Err(e) => {
+                            form.error = Some(e);
+                            self.modal = Some(Modal::Form(form));
+                        }
+                    },
+                }
+            }
+            Modal::Confirm { message, action } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.delete(action),
+                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {}
+                _ => self.modal = Some(Modal::Confirm { message, action }),
+            },
+            Modal::Message { .. } => {}
+        }
+    }
+
+    /// Keeps dependent fields consistent after a keystroke in a form.
+    fn sync_form(&self, before: &Form, form: &mut Form) {
+        match form.target {
+            Target::Transaction(_) => {
+                let ticker = normalize_ticker(form.get("ticker"));
+                if ticker != normalize_ticker(before.get("ticker")) {
+                    let class = self
+                        .data
+                        .asset(&ticker)
+                        .map_or(AssetClass::guess(&ticker), |a| a.class);
+                    form.field_mut("class").choice = AssetClass::ALL
+                        .iter()
+                        .position(|c| *c == class)
+                        .unwrap_or(0);
+                }
+            }
+            Target::FixedIncome(_) => {
+                if form.choice("product") != before.choice("product") {
+                    forms::product_changed(form);
+                }
+                forms::sync_fixed_income_form(form);
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_form(&mut self, form: &Form) -> Result<String, String> {
+        let db_err = |e: anyhow::Error| format!("{e:#}");
+        match form.target {
+            Target::Transaction(id) => {
+                let hash = self
+                    .data
+                    .txs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.import_hash.clone());
+                let (tx, class) = forms::read_transaction(form, id, hash)?;
+                self.check_history(&tx)?;
+                self.db.save_transaction(&tx, class).map_err(db_err)?;
+                Ok(format!(
+                    "Saved {} {}",
+                    tx.kind.label().to_lowercase(),
+                    tx.ticker
+                ))
+            }
+            Target::Dividend(id) => {
+                let hash = self
+                    .data
+                    .divs
+                    .iter()
+                    .find(|d| d.id == id)
+                    .and_then(|d| d.import_hash.clone());
+                let d = forms::read_dividend(form, id, hash)?;
+                self.db.save_dividend(&d).map_err(db_err)?;
+                Ok(format!(
+                    "Saved {} {}",
+                    d.ticker,
+                    d.kind.label().to_lowercase()
+                ))
+            }
+            Target::FixedIncome(id) => {
+                let f = forms::read_fixed_income(form, id)?;
+                self.db.save_fixed_income(&f).map_err(db_err)?;
+                Ok(format!("Saved {}", f.name))
+            }
+            Target::Asset(id) => {
+                let (name, class) = forms::read_asset(form);
+                self.db.update_asset(id, &name, class).map_err(db_err)?;
+                Ok(format!("Updated asset as {}", class.label()))
+            }
+        }
+    }
+
+    /// Rejects a transaction that would make the history inconsistent (e.g. selling more than held).
+    fn check_history(&self, tx: &Transaction) -> Result<(), String> {
+        let d = &self.data;
+        let mut candidate: Vec<Transaction> = d
+            .txs
+            .iter()
+            .filter(|t| t.id != tx.id || tx.id == 0)
+            .cloned()
+            .collect();
+        candidate.push(tx.clone());
+        let after = portfolio::compute(&d.assets, &candidate, &d.divs, &d.quotes);
+        let existing: HashSet<&String> = d.report.warnings.iter().collect();
+        match after
+            .warnings_for(&tx.ticker)
+            .find(|w| !existing.contains(w))
+        {
+            Some(w) => Err(format!(
+                "Not saved — {}",
+                w.split_once(": ").map_or(w.as_str(), |x| x.1)
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn delete(&mut self, action: Delete) {
+        let res = match action {
+            Delete::Transaction(id) => self.db.delete_transaction(id),
+            Delete::Dividend(id) => self.db.delete_dividend(id),
+            Delete::FixedIncome(id) => self.db.delete_fixed_income(id),
+        }
+        .and_then(|_| self.reload());
+        match res {
+            Ok(()) => self.ok("Deleted"),
+            Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    // ---- import -------------------------------------------------------------------------
+
+    fn import_input_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => self.import.editing = false,
+            KeyCode::Enter => {
+                self.import.editing = false;
+                self.load_preview();
+            }
+            KeyCode::Tab => {
+                if let Some(p) = complete_path(&self.import.path) {
+                    self.import.path = p;
+                }
+            }
+            KeyCode::Backspace => {
+                self.import.path.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.import.path.clear()
+            }
+            KeyCode::Char(c) => self.import.path.push(c),
+            _ => {}
+        }
+    }
+
+    fn load_preview(&mut self) {
+        let path = expand_tilde(self.import.path.trim());
+        let parsed = match b3::read_file(&path).and_then(|s| b3::parse(&s)) {
+            Ok(p) => p,
+            Err(e) => return self.error(format!("{e:#}")),
+        };
+        let existing = match self.db.existing_hashes() {
+            Ok(h) => h,
+            Err(e) => return self.error(format!("{e:#}")),
+        };
+        let is_new = |h: &Option<String>| h.as_ref().is_none_or(|h| !existing.contains(h));
+        let total = parsed.transactions.len() + parsed.dividends.len();
+        let txs: Vec<Transaction> = parsed
+            .transactions
+            .into_iter()
+            .filter(|t| is_new(&t.import_hash))
+            .collect();
+        let divs: Vec<Dividend> = parsed
+            .dividends
+            .into_iter()
+            .filter(|d| is_new(&d.import_hash))
+            .collect();
+        let duplicates = total - txs.len() - divs.len();
+        let mut view = ListView::default();
+        view.clamp(txs.len() + divs.len());
+        self.import.preview = Some(Preview {
+            path,
+            kind: parsed.kind.unwrap_or(b3::ExportKind::Negociacao),
+            txs,
+            divs,
+            duplicates,
+            skipped: parsed.skipped,
+            view,
+        });
+    }
+
+    fn commit_import(&mut self) {
+        let Some(p) = self.import.preview.take() else {
+            return;
+        };
+        if p.txs.is_empty() && p.divs.is_empty() {
+            return self.set_status(Level::Info, "Nothing new to import");
+        }
+        let known: HashSet<String> = self.data.assets.iter().map(|a| a.ticker.clone()).collect();
+        let new_tickers: HashSet<&String> = p
+            .txs
+            .iter()
+            .map(|t| &t.ticker)
+            .chain(p.divs.iter().map(|d| &d.ticker))
+            .filter(|t| !known.contains(*t))
+            .collect();
+        match self
+            .db
+            .import(&p.txs, &p.divs)
+            .and_then(|o| self.reload().map(|_| o))
+        {
+            Ok(o) => {
+                let mut msg = format!(
+                    "Imported {} transactions and {} dividends",
+                    o.transactions, o.dividends
+                );
+                if !new_tickers.is_empty() {
+                    msg.push_str(&format!(
+                        " · {} new assets with guessed classes — check them in Positions (e)",
+                        new_tickers.len()
+                    ));
+                }
+                if !self.data.report.warnings.is_empty() {
+                    msg.push_str(&format!(
+                        " · {} warnings (Positions → w)",
+                        self.data.report.warnings.len()
+                    ));
+                }
+                self.ok(msg);
+                self.refresh_market();
+            }
+            Err(e) => self.error(format!("Import failed, nothing was saved: {e:#}")),
+        }
+    }
+}
+
+fn help(db_path: &Path) -> Modal {
+    let lines = [
+        "Global",
+        "  1-6 / Tab / Shift-Tab   switch tab",
+        "  r                       refresh quotes and CDI/IPCA",
+        "  ?                       this help        q / Ctrl-C   quit",
+        "",
+        "Tables",
+        "  ↑↓ / j k / PgUp PgDn / g G   move",
+        "  a add   e edit   d delete   / filter by ticker   Esc clear filter",
+        "",
+        "Positions",
+        "  Enter  show transactions of the ticker      a  add transaction",
+        "  v  add dividend   e  edit asset class/name   s  change sort",
+        "  z  show/hide closed positions               w  data warnings",
+        "",
+        "Import",
+        "  Enter  type the path to a B3 export (.xlsx or .csv), Tab completes",
+        "  Enter  on the preview to import, Esc to discard",
+        "",
+        "Numbers accept 1.234,56 or 1234.56; dates dd/mm/yyyy.",
+    ];
+    let mut lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+    lines.push(format!("Database: {}", db_path.display()));
+    Modal::Message {
+        title: "Help".into(),
+        lines,
+    }
+}
