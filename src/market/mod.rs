@@ -1,0 +1,126 @@
+//! Background worker that fetches market data so the UI never blocks on the network.
+//!
+//! The UI sends [`Request`]s and drains [`Update`]s every tick; only the UI thread touches the DB.
+
+mod bcb;
+mod yahoo;
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+use chrono::{Local, NaiveDate};
+use rust_decimal::Decimal;
+use ureq::Agent;
+
+use crate::domain::model::Quote;
+
+pub enum Request {
+    Quotes(Vec<String>),
+    /// (SGS series code, first date to fetch)
+    Rates(Vec<(i64, NaiveDate)>),
+}
+
+pub enum Update {
+    Quote(Quote),
+    QuoteFailed {
+        ticker: String,
+        error: String,
+    },
+    QuotesDone {
+        ok: usize,
+        failed: usize,
+    },
+    Rates {
+        series: i64,
+        points: Vec<(NaiveDate, Decimal)>,
+    },
+    RatesFailed {
+        series: i64,
+        error: String,
+    },
+    RatesDone,
+}
+
+pub struct Market {
+    requests: Sender<Request>,
+    pub updates: Receiver<Update>,
+}
+
+impl Market {
+    pub fn spawn() -> Market {
+        let (req_tx, req_rx) = mpsc::channel::<Request>();
+        let (upd_tx, upd_rx) = mpsc::channel::<Update>();
+        thread::Builder::new()
+            .name("market".into())
+            .spawn(move || worker(req_rx, upd_tx))
+            .expect("spawn market thread");
+        Market {
+            requests: req_tx,
+            updates: upd_rx,
+        }
+    }
+
+    pub fn request(&self, r: Request) {
+        // The worker only stops when this sender is dropped, so send cannot fail while we exist.
+        let _ = self.requests.send(r);
+    }
+}
+
+fn worker(requests: Receiver<Request>, updates: Sender<Update>) {
+    let agent: Agent = Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into();
+
+    for req in requests {
+        let sent = match req {
+            Request::Quotes(tickers) => {
+                let (mut ok, mut failed) = (0, 0);
+                for ticker in tickers {
+                    let update = match yahoo::fetch(&agent, &ticker) {
+                        Ok(p) => {
+                            ok += 1;
+                            Update::Quote(Quote {
+                                ticker,
+                                price: p.price,
+                                prev_close: p.prev_close,
+                                fetched_at: Local::now().naive_local(),
+                            })
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            Update::QuoteFailed {
+                                ticker,
+                                error: format!("{e:#}"),
+                            }
+                        }
+                    };
+                    if updates.send(update).is_err() {
+                        return;
+                    }
+                }
+                updates.send(Update::QuotesDone { ok, failed })
+            }
+            Request::Rates(wanted) => {
+                let today = Local::now().date_naive();
+                for (series, from) in wanted {
+                    let update = match bcb::fetch(&agent, series, from, today) {
+                        Ok(points) => Update::Rates { series, points },
+                        Err(e) => Update::RatesFailed {
+                            series,
+                            error: format!("{e:#}"),
+                        },
+                    };
+                    if updates.send(update).is_err() {
+                        return;
+                    }
+                }
+                updates.send(Update::RatesDone)
+            }
+        };
+        if sent.is_err() {
+            return;
+        }
+    }
+}
