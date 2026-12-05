@@ -316,7 +316,8 @@ fn parse_event(row: &[Cell], cols: &Columns, hasher: &mut Hasher, out: &mut Pars
         "dividendo" => Target::Div(DividendKind::Dividend),
         "juros sobre capital proprio" => Target::Div(DividendKind::Jcp),
         "rendimento" => Target::Div(DividendKind::Rendimento),
-        "desdobramento" => Target::Tx(TxKind::Split),
+        // B3 has used both names for a stock split.
+        "desdobramento" | "desdobro" => Target::Tx(TxKind::Split),
         "bonificacao em ativos" => Target::Tx(TxKind::Bonus),
         "transferencia - liquidacao" | "compra" | "venda" => {
             return out.skip("trade settlements (import the Negociação export instead)");
@@ -446,7 +447,8 @@ mod tests {
             events,
             [
                 ("MGLU3", TxKind::Split, dec!(300)),
-                ("ITSA4", TxKind::Bonus, dec!(5))
+                ("ITSA4", TxKind::Bonus, dec!(5)),
+                ("MGLU3", TxKind::Split, dec!(9)),
             ]
         );
 
