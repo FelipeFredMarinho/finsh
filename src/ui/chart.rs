@@ -22,7 +22,16 @@ fn reais(v: f64) -> String {
 }
 
 pub fn position_chart(f: &mut Frame, area: Rect, app: &App, ticker: &str) {
-    let points = app.position_timeline(ticker);
+    let mut points = app.position_timeline(ticker);
+    // A sold-out position ends at zero on the sale day; plotting that would squash the
+    // y-axis, so the line stops on the last day held and the footer names the sale date.
+    let sold_on = points
+        .last()
+        .filter(|p| p.quantity.is_zero())
+        .map(|p| p.date);
+    if sold_on.is_some() {
+        points.pop();
+    }
     let (loading, error) = app.history_status(ticker);
     let title = format!("{ticker} · invested vs. value");
 
@@ -117,17 +126,19 @@ pub fn position_chart(f: &mut Frame, area: Rect, app: &App, ticker: &str) {
     } else if let Some(e) = error {
         title_spans.push(Span::styled(format!(" history: {e} "), theme::negative()));
     }
+    let period = match sold_on {
+        Some(d) => format!(
+            " held {} – {} · sold out ",
+            first.format("%d/%m/%Y"),
+            d.format("%d/%m/%Y")
+        ),
+        None => format!(" since {} ", first.format("%d/%m/%Y")),
+    };
     let chart = Chart::new(datasets)
         .block(
             ratatui::widgets::Block::bordered()
                 .title(Line::from(title_spans))
-                .title_bottom(
-                    Line::styled(
-                        format!(" since {} ", first.format("%d/%m/%Y")),
-                        theme::dim(),
-                    )
-                    .right_aligned(),
-                )
+                .title_bottom(Line::styled(period, theme::dim()).right_aligned())
                 .border_style(theme::dim()),
         )
         .x_axis(x_axis)

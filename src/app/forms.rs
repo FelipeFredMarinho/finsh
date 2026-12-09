@@ -48,9 +48,13 @@ fn date(form: &Form, key: &str, label: &str) -> Result<NaiveDate, String> {
 }
 
 fn ticker(form: &Form) -> Result<String, String> {
-    let t = normalize_ticker(form.get("ticker"));
+    ticker_field(form, "ticker", "Ticker")
+}
+
+fn ticker_field(form: &Form, key: &str, label: &str) -> Result<String, String> {
+    let t = normalize_ticker(form.get(key));
     if t.is_empty() {
-        return Err("Ticker is required".into());
+        return Err(format!("{label} is required"));
     }
     if !t.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(format!(
@@ -76,7 +80,7 @@ pub fn transaction_form(existing: Option<&Transaction>, ticker: &str, class: Ass
         .hint("applies to the whole asset"),
         Field::choice("kind", "Type", &labels(TxKind::ALL, TxKind::label))
             .selected(index_of(TxKind::ALL, kind))
-            .hint("Split/Reverse split: quantity = shares added/removed"),
+            .hint("Split/Reverse split: quantity = shares added/removed · Ticker change: see From ticker"),
         Field::date("date", "Date").value(existing.map_or_else(today, |t| fmt_date(t.date))),
         Field::number("quantity", "Quantity")
             .value(existing.map(|t| fmt_input(t.quantity)).unwrap_or_default()),
@@ -89,6 +93,13 @@ pub fn transaction_form(existing: Option<&Transaction>, ticker: &str, class: Ass
         Field::text("broker", "Broker")
             .value(existing.map(|t| t.broker.clone()).unwrap_or_default()),
         Field::text("note", "Note").value(existing.map(|t| t.note.clone()).unwrap_or_default()),
+        Field::upper("from", "From ticker")
+            .value(
+                existing
+                    .and_then(|t| t.from_ticker.clone())
+                    .unwrap_or_default(),
+            )
+            .hint("Ticker change only: the old ticker; quantity = new shares received"),
     ];
     let id = existing.map_or(0, |t| t.id);
     let title = if id == 0 {
@@ -114,8 +125,18 @@ pub fn read_transaction(
     if quantity <= Decimal::ZERO {
         return Err("Quantity must be positive".into());
     }
+    let from_ticker = match kind {
+        TxKind::Conversion => {
+            let from = ticker_field(form, "from", "From ticker")?;
+            if from == normalize_ticker(form.get("ticker")) {
+                return Err("From ticker must differ from the new ticker".into());
+            }
+            Some(from)
+        }
+        _ => None,
+    };
     let price = match kind {
-        TxKind::Split | TxKind::Grouping => {
+        TxKind::Split | TxKind::Grouping | TxKind::Conversion => {
             opt_decimal(form, "price", "Unit price")?.unwrap_or_default()
         }
         TxKind::Bonus => decimal(form, "price", "Unit price")?,
@@ -142,6 +163,7 @@ pub fn read_transaction(
         broker: form.get("broker").to_string(),
         note: form.get("note").to_string(),
         import_hash,
+        from_ticker,
     };
     Ok((tx, class))
 }
@@ -331,7 +353,11 @@ pub fn asset_form(a: &Asset) -> Form {
             "Class",
             &labels(AssetClass::ALL, AssetClass::label),
         )
-        .selected(index_of(AssetClass::ALL, a.class)),
+        .selected(index_of(AssetClass::ALL, a.class))
+        .hint(match a.class_source {
+            ClassSource::User => "set by you".to_string(),
+            s => format!("{}; saving makes it your choice", s.label()),
+        }),
     ];
     Form::new(format!("Edit {}", a.ticker), Target::Asset(a.id), fields)
 }
@@ -366,6 +392,43 @@ mod tests {
 
         let again = transaction_form(Some(&tx), "", class);
         assert_eq!(again.get("price"), "38,5");
+    }
+
+    #[test]
+    fn ticker_change_form() {
+        let mut form = transaction_form(None, "WIZC3", AssetClass::Stock);
+        form.field_mut("kind").choice = index_of(TxKind::ALL, TxKind::Conversion);
+        form.field_mut("date").value = "10/02/2023".into();
+        form.field_mut("quantity").value = "120".into();
+        assert!(
+            read_transaction(&form, 0, None)
+                .unwrap_err()
+                .contains("From ticker is required")
+        );
+        form.field_mut("from").value = "wizc3".into();
+        assert!(
+            read_transaction(&form, 0, None)
+                .unwrap_err()
+                .contains("differ")
+        );
+        form.field_mut("from").value = "wizs3".into();
+        let (tx, _) = read_transaction(&form, 0, None).unwrap();
+        assert_eq!(
+            (tx.kind, tx.from_ticker.as_deref(), tx.price),
+            (TxKind::Conversion, Some("WIZS3"), Decimal::ZERO)
+        );
+        assert_eq!(
+            transaction_form(Some(&tx), "", AssetClass::Stock).get("from"),
+            "WIZS3"
+        );
+
+        // Other kinds never keep a stray From ticker.
+        form.field_mut("kind").choice = index_of(TxKind::ALL, TxKind::Buy);
+        form.field_mut("price").value = "6".into();
+        assert_eq!(
+            read_transaction(&form, 0, None).unwrap().0.from_ticker,
+            None
+        );
     }
 
     #[test]

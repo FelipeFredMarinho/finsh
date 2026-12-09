@@ -7,12 +7,42 @@ use rust_decimal::prelude::FromPrimitive;
 use serde_json::Value;
 use ureq::Agent;
 
+use crate::domain::model::AssetClass;
+
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) finsh";
 
 #[derive(Debug)]
 pub struct Price {
     pub price: Decimal,
     pub prev_close: Option<Decimal>,
+    /// The security type B3 lists, when the names tell.
+    pub class: Option<AssetClass>,
+}
+
+/// Classifies a B3 security from Yahoo's names. The short name is B3's 12-character trading
+/// name followed by its specification code: `ON`/`PN` shares, `UNT` units (bundles of ON and
+/// PN shares such as TAEE11), `DR…` BDRs and `CI` fund quotas. Funds are ETFs when the long
+/// name says index ("índice"); other listed funds (FII, Fiagro, FI-Infra) count as FIIs.
+pub fn classify(short_name: &str, long_name: &str) -> Option<AssetClass> {
+    let spec: String = short_name.chars().skip(12).collect();
+    let spec = spec.split_whitespace().next()?;
+    if spec.starts_with("ON") || spec.starts_with("PN") || spec.starts_with("UNT") {
+        return Some(AssetClass::Stock);
+    }
+    if spec.starts_with("DR") {
+        return Some(AssetClass::Bdr);
+    }
+    let long = long_name.to_lowercase();
+    if ["índice", "indice", "index"]
+        .iter()
+        .any(|w| long.contains(w))
+    {
+        return Some(AssetClass::Etf);
+    }
+    if spec.starts_with("CI") || long.contains("fundo") || long.contains("fii") {
+        return Some(AssetClass::Fii);
+    }
+    None
 }
 
 fn to_dec(v: &Value) -> Option<Decimal> {
@@ -28,7 +58,15 @@ pub fn parse_chart(body: &Value) -> Result<Price> {
     let meta = &body["chart"]["result"][0]["meta"];
     let price = to_dec(&meta["regularMarketPrice"]).context("response has no price")?;
     let prev_close = to_dec(&meta["chartPreviousClose"]).or_else(|| to_dec(&meta["previousClose"]));
-    Ok(Price { price, prev_close })
+    let class = classify(
+        meta["shortName"].as_str().unwrap_or_default(),
+        meta["longName"].as_str().unwrap_or_default(),
+    );
+    Ok(Price {
+        price,
+        prev_close,
+        class,
+    })
 }
 
 fn get(agent: &Agent, ticker: &str, query: &str) -> Result<Value> {
@@ -122,12 +160,71 @@ mod tests {
         let body = serde_json::json!({
             "chart": {"result": [{"meta": {
                 "symbol": "PETR4.SA", "currency": "BRL",
-                "regularMarketPrice": 38.17, "chartPreviousClose": 37.9
+                "regularMarketPrice": 38.17, "chartPreviousClose": 37.9,
+                "shortName": "PETROBRAS   PN      N2",
+                "longName": "Petróleo Brasileiro S.A. - Petrobras"
             }}], "error": null}
         });
         let p = parse_chart(&body).unwrap();
         assert_eq!(p.price, dec!(38.17));
         assert_eq!(p.prev_close, Some(dec!(37.9)));
+        assert_eq!(p.class, Some(AssetClass::Stock));
+    }
+
+    #[test]
+    fn classifies_from_b3_names() {
+        use AssetClass::*;
+        // Real Yahoo names: B3's 12-character trading name, then the specification code.
+        let cases = [
+            (
+                "TAESA       UNT     N2",
+                "Transmissora Aliança de Energia Elétrica S.A.",
+                Some(Stock),
+            ),
+            (
+                "SANTANDER BRUNT",
+                "Banco Santander (Brasil) S.A.",
+                Some(Stock),
+            ),
+            ("IGUATEMI S.AUNT     N1", "Iguatemi S.A.", Some(Stock)),
+            ("VALE        ON      NM", "Vale S.A.", Some(Stock)),
+            ("ITAUSA      PN  EJ  N1", "Itaúsa S.A.", Some(Stock)),
+            ("APPLE       DRN", "Apple Inc.", Some(Bdr)),
+            (
+                "FII KINEA   CI  ER",
+                "Kinea Renda Imobiliária Fundo de Investimento Imobiliário",
+                Some(Fii),
+            ),
+            (
+                "FII XP MALLSCI",
+                "Xp Malls Fundo Investimentos Imobiliarios",
+                Some(Fii),
+            ),
+            (
+                "FIAGRO SUNO CI",
+                "Suno Agro - Fiagro-Imobiliario",
+                Some(Fii),
+            ),
+            (
+                "ISHARES BOVACI",
+                "ISHARES IBOVESPA CLASSE DE ÍNDICE - RESPONSABILIDADE LIMITADA",
+                Some(Etf),
+            ),
+            (
+                "IT NOW B5P2 F11",
+                "IT NOW IMA-B5 P2 FUNDO DE INDICE RESPONSABILIDADE LIMITADA",
+                Some(Etf),
+            ),
+            (
+                "HASHDEX NCI CI",
+                "HASHDEX NASDAQ CME CRYPTO INDEX FUNDO DE ÍNDICE",
+                Some(Etf),
+            ),
+            ("PETR4", "", None),
+        ];
+        for (short, long, want) in cases {
+            assert_eq!(classify(short, long), want, "{short}");
+        }
     }
 
     #[test]

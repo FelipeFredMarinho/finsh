@@ -8,6 +8,7 @@ macro_rules! str_enum {
         pub enum $name { $($var),+ }
 
         impl $name {
+            #[allow(dead_code)] // not every enum is offered as a choice
             pub const ALL: &'static [$name] = &[$($name::$var),+];
 
             pub fn as_str(self) -> &'static str {
@@ -32,18 +33,27 @@ str_enum!(AssetClass {
     Bdr => "BDR", "BDR",
 });
 
+str_enum!(ClassSource {
+    Guess => "GUESS", "guessed from the ticker",
+    Detected => "DETECTED", "from the B3 listing",
+    User => "USER", "set by you",
+});
+
 str_enum!(TxKind {
     Buy => "BUY", "Buy",
     Sell => "SELL", "Sell",
     Split => "SPLIT", "Split",
     Grouping => "GROUPING", "Reverse split",
     Bonus => "BONUS", "Bonus shares",
+    Conversion => "CONVERSION", "Ticker change",
 });
 
 str_enum!(DividendKind {
     Dividend => "DIVIDEND", "Dividend",
     Jcp => "JCP", "JCP",
     Rendimento => "RENDIMENTO", "Rendimento",
+    // Proventos on lent shares, paid back by the borrower.
+    Reembolso => "REEMBOLSO", "Reembolso",
 });
 
 str_enum!(FiProduct {
@@ -62,8 +72,9 @@ str_enum!(Indexer {
 });
 
 impl AssetClass {
-    /// Best-effort guess from a B3 ticker: units ending in 11 are usually FIIs or ETFs,
-    /// 32-35 are BDRs. The user can correct it afterwards.
+    /// Best-effort guess from a B3 ticker: most ending in 11 are FIIs (but ETFs and units such
+    /// as TAEE11 share the suffix), 32-35 are BDRs. The quote refresh corrects it from B3's
+    /// listing, and the user can override it.
     pub fn guess(ticker: &str) -> AssetClass {
         let digits: String = ticker
             .chars()
@@ -104,6 +115,7 @@ pub struct Asset {
     pub ticker: String,
     pub name: String,
     pub class: AssetClass,
+    pub class_source: ClassSource,
 }
 
 /// A buy/sell or a corporate event.
@@ -113,6 +125,8 @@ pub struct Asset {
 /// - Split: `quantity` new shares received at no cost (e.g. 100 shares, 1:2 split → 100).
 /// - Grouping: `quantity` shares removed, total cost unchanged.
 /// - Bonus: `quantity` shares received, each with cost basis `price`.
+/// - Conversion (ticker change, merger, incorporation): `quantity` shares of `ticker` received
+///   for the whole position in `from_ticker`, whose cost basis carries over.
 #[derive(Debug, Clone)]
 pub struct Transaction {
     pub id: i64,
@@ -125,6 +139,7 @@ pub struct Transaction {
     pub broker: String,
     pub note: String,
     pub import_hash: Option<String>,
+    pub from_ticker: Option<String>,
 }
 
 #[derive(Debug, Clone)]

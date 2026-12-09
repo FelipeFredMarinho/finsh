@@ -4,7 +4,7 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, Table, Wrap};
 
-use super::{block, right, theme};
+use super::{block, col, fill, fit, pick, right, theme, widths};
 use crate::app::App;
 use crate::num::{fmt_date, fmt_money, fmt_qty};
 
@@ -73,6 +73,15 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
             Span::styled(format!("{} already imported", p.duplicates), theme::dim()),
         ]),
     ];
+    if !p.auctions.is_empty() {
+        lines.push(Line::styled(
+            format!(
+                "{} fraction auction payments will price fraction sales from earlier files",
+                p.auctions.len()
+            ),
+            theme::accent(),
+        ));
+    }
     if !p.skipped.is_empty() {
         lines.push(Line::styled("Skipped rows:", theme::warning()));
         for (reason, n) in &p.skipped {
@@ -86,50 +95,60 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     .areas(preview);
     f.render_widget(Paragraph::new(lines).block(block("Preview")), summary);
 
+    let cols = [
+        col(10, 0),
+        col(8, 0),
+        col(13, 0),
+        col(9, 0),
+        col(14, 0),
+        fill(10, 1),
+    ];
+    let keep = fit(table.width, &cols);
     let tx_rows = p.txs.iter().map(|t| {
-        Row::new(vec![
-            fmt_date(t.date).into(),
-            t.ticker.clone().bold().into(),
-            t.kind.label().into(),
-            right(fmt_qty(t.quantity)),
-            right(fmt_money(t.price)),
-            Cell::from(t.broker.clone()).style(theme::dim()),
-        ])
+        Row::new(pick(
+            vec![
+                fmt_date(t.date).into(),
+                t.ticker.clone().bold().into(),
+                t.kind.label().into(),
+                right(fmt_qty(t.quantity)),
+                right(fmt_money(t.price)),
+                Cell::from(t.broker.clone()).style(theme::dim()),
+            ],
+            &keep,
+        ))
     });
     let div_rows = p.divs.iter().map(|d| {
-        Row::new(vec![
-            fmt_date(d.pay_date).into(),
-            d.ticker.clone().bold().into(),
-            d.kind.label().into(),
-            right(""),
-            right(fmt_money(d.gross)),
-            "".into(),
-        ])
+        Row::new(pick(
+            vec![
+                fmt_date(d.pay_date).into(),
+                d.ticker.clone().bold().into(),
+                d.kind.label().into(),
+                right(""),
+                right(fmt_money(d.gross)),
+                "".into(),
+            ],
+            &keep,
+        ))
     });
     let rows: Vec<Row> = tx_rows.chain(div_rows).collect();
-    let header = Row::new(vec![
-        "Date".into(),
-        "Ticker".into(),
-        "Type".into(),
-        right("Qty"),
-        right("Price / value"),
-        "Broker".into(),
-    ])
+    let header = Row::new(pick(
+        vec![
+            "Date".into(),
+            "Ticker".into(),
+            "Type".into(),
+            right("Qty"),
+            right("Price / value"),
+            "Broker".into(),
+        ],
+        &keep,
+    ))
     .style(theme::dim());
-    let widths = [
-        Constraint::Length(10),
-        Constraint::Length(8),
-        Constraint::Length(13),
-        Constraint::Length(9),
-        Constraint::Length(14),
-        Constraint::Fill(1),
-    ];
     let title = if rows.is_empty() {
         "Nothing new in this file".to_string()
     } else {
         "Will be imported — Enter to confirm, Esc to discard".to_string()
     };
-    let t = Table::new(rows, widths)
+    let t = Table::new(rows, widths(&cols, &keep))
         .header(header)
         .block(block(title))
         .row_highlight_style(theme::selected());

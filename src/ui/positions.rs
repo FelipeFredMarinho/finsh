@@ -5,9 +5,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row, Table};
 use rust_decimal::Decimal;
 
-use super::{empty, pnl_cell, right, theme};
+use super::{col, empty, fill, fit, pick, pnl_cell, right, theme, widths};
 use crate::app::App;
-use crate::domain::model::TxKind;
 use crate::num::{fmt_date, fmt_fixed, fmt_money, fmt_pct, fmt_qty, fmt_signed_money};
 
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
@@ -55,6 +54,21 @@ fn draw_table(f: &mut Frame, area: Rect, app: &mut App) {
     let total_divs: Decimal = positions.iter().map(|p| p.dividends).sum();
     let open = positions.iter().filter(|p| p.is_open()).count();
 
+    let cols = [
+        col(9, 0),
+        col(6, 6),
+        col(8, 0),
+        col(13, 3),
+        col(12, 4),
+        col(8, 5),
+        col(15, 0),
+        col(15, 0),
+        col(9, 2),
+        col(7, 7),
+        col(14, 8),
+        col(13, 9),
+    ];
+    let keep = fit(area.width, &cols);
     let rows: Vec<Row> = positions
         .iter()
         .map(|p| {
@@ -74,76 +88,70 @@ fn draw_table(f: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 p.ticker.clone()
             };
-            Row::new(vec![
-                ticker.bold().into(),
-                Cell::from(p.class.label())
-                    .style(ratatui::style::Style::new().fg(theme::class_color(p.class))),
-                right(fmt_qty(p.quantity)),
-                right(fmt_money(p.avg_price())),
-                right(p.last_price.map_or("—".into(), fmt_money)),
-                pnl_cell(p.day_change_pct(), fmt_pct),
-                right(fmt_money(p.market_value())),
-                pnl_cell(p.unrealized(), fmt_signed_money),
-                pnl_cell(p.unrealized_pct(), fmt_pct),
-                right(fmt_fixed(weight, 1) + "%"),
-                pnl_cell(
-                    (!p.realized.is_zero()).then_some(p.realized),
-                    fmt_signed_money,
-                ),
-                right(fmt_money(p.dividends)),
-            ])
+            Row::new(pick(
+                vec![
+                    ticker.bold().into(),
+                    Cell::from(p.class.label())
+                        .style(ratatui::style::Style::new().fg(theme::class_color(p.class))),
+                    right(fmt_qty(p.quantity)),
+                    right(fmt_money(p.avg_price())),
+                    right(p.last_price.map_or("—".into(), fmt_money)),
+                    pnl_cell(p.day_change_pct(), fmt_pct),
+                    right(fmt_money(p.market_value())),
+                    pnl_cell(p.unrealized(), fmt_signed_money),
+                    pnl_cell(p.unrealized_pct(), fmt_pct),
+                    right(fmt_fixed(weight, 1) + "%"),
+                    pnl_cell(
+                        (!p.realized.is_zero()).then_some(p.realized),
+                        fmt_signed_money,
+                    ),
+                    right(fmt_money(p.dividends)),
+                ],
+                &keep,
+            ))
             .style(style)
         })
         .collect();
 
     let total_pnl = total_value - total_cost;
     let total_pct = (!total_cost.is_zero()).then(|| total_pnl / total_cost * Decimal::ONE_HUNDRED);
-    let footer = Row::new(vec![
-        "Total".bold().into(),
-        "".into(),
-        "".into(),
-        right(fmt_money(total_cost)).dim(),
-        "".into(),
-        "".into(),
-        right(fmt_money(total_value)).bold(),
-        pnl_cell(Some(total_pnl), fmt_signed_money),
-        pnl_cell(total_pct, fmt_pct),
-        "".into(),
-        pnl_cell(Some(app.data.report.realized()), fmt_signed_money),
-        right(fmt_money(total_divs)),
-    ])
+    let footer = Row::new(pick(
+        vec![
+            "Total".bold().into(),
+            "".into(),
+            "".into(),
+            right(fmt_money(total_cost)).dim(),
+            "".into(),
+            "".into(),
+            right(fmt_money(total_value)).bold(),
+            pnl_cell(Some(total_pnl), fmt_signed_money),
+            pnl_cell(total_pct, fmt_pct),
+            "".into(),
+            pnl_cell(Some(app.data.report.realized()), fmt_signed_money),
+            right(fmt_money(total_divs)),
+        ],
+        &keep,
+    ))
     .top_margin(1);
 
-    let header = Row::new(vec![
-        "Ticker".into(),
-        "Class".into(),
-        right("Qty"),
-        right("Avg price"),
-        right("Price"),
-        right("Day"),
-        right("Value"),
-        right("P&L"),
-        right("P&L %"),
-        right("Weight"),
-        right("Realized"),
-        right("Dividends"),
-    ])
+    let header = Row::new(pick(
+        vec![
+            "Ticker".into(),
+            "Class".into(),
+            right("Qty"),
+            right("Avg price"),
+            right("Price"),
+            right("Day"),
+            right("Value"),
+            right("P&L"),
+            right("P&L %"),
+            right("Weight"),
+            right("Realized"),
+            right("Dividends"),
+        ],
+        &keep,
+    ))
     .style(theme::dim());
-
-    let widths = [
-        Constraint::Length(9),
-        Constraint::Length(6),
-        Constraint::Length(8),
-        Constraint::Length(13),
-        Constraint::Length(12),
-        Constraint::Length(8),
-        Constraint::Length(15),
-        Constraint::Length(15),
-        Constraint::Length(9),
-        Constraint::Length(7),
-        Constraint::Length(14),
-        Constraint::Length(13),
-    ];
 
     let warnings = app.data.report.warnings.len();
     let mut title = vec![Span::styled(
@@ -159,7 +167,7 @@ fn draw_table(f: &mut Frame, area: Rect, app: &mut App) {
             theme::warning(),
         ));
     }
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, widths(&cols, &keep))
         .header(header)
         .footer(footer)
         .block(
@@ -173,7 +181,7 @@ fn draw_table(f: &mut Frame, area: Rect, app: &mut App) {
 }
 
 /// Full-screen view of one position: stats, invested vs. value chart and its transactions.
-fn draw_detail(f: &mut Frame, area: Rect, app: &App, ticker: &str) {
+fn draw_detail(f: &mut Frame, area: Rect, app: &mut App, ticker: &str) {
     let Some(p) = app
         .data
         .report
@@ -188,7 +196,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, ticker: &str) {
             "This position no longer exists. Press Esc to go back.",
         );
     };
-    let txs: Vec<_> = app.data.txs.iter().filter(|t| t.ticker == ticker).collect();
+    let txs = app.detail_tx_list();
     let tx_rows = (txs.len() as u16).clamp(1, 8) + 3;
     let [stats, chart, table] = Layout::vertical([
         Constraint::Length(4),
@@ -259,67 +267,65 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App, ticker: &str) {
 
     super::chart::position_chart(f, chart, app, ticker);
 
+    let cols = [
+        col(10, 0),
+        col(13, 0),
+        col(9, 0),
+        col(13, 2),
+        col(10, 3),
+        col(15, 0),
+        fill(10, 4),
+    ];
+    let keep = fit(table.width, &cols);
     let rows: Vec<Row> = txs
         .iter()
         .map(|t| {
-            let (style, total) = match t.kind {
-                TxKind::Buy => (theme::positive(), Some(t.quantity * t.price + t.fees)),
-                TxKind::Sell => (theme::negative(), Some(t.quantity * t.price - t.fees)),
-                TxKind::Bonus => (theme::warning(), Some(t.quantity * t.price)),
-                TxKind::Split | TxKind::Grouping => (theme::warning(), None),
-            };
-            let priced = !matches!(t.kind, TxKind::Split | TxKind::Grouping);
-            Row::new(vec![
-                fmt_date(t.date).into(),
-                Cell::from(t.kind.label()).style(style),
-                right(fmt_qty(t.quantity)),
-                right(if priced {
-                    fmt_money(t.price)
-                } else {
-                    "—".into()
-                }),
-                right(if t.fees.is_zero() {
-                    "—".into()
-                } else {
-                    fmt_money(t.fees)
-                }),
-                right(total.map_or("—".into(), fmt_money)),
-                t.broker.clone().into(),
-            ])
+            let (style, price, total) = super::tx_display(t);
+            Row::new(pick(
+                vec![
+                    fmt_date(t.date).into(),
+                    Cell::from(t.kind.label()).style(style),
+                    right(fmt_qty(t.quantity)),
+                    right(price),
+                    right(if t.fees.is_zero() {
+                        "—".into()
+                    } else {
+                        fmt_money(t.fees)
+                    }),
+                    right(total.map_or("—".into(), fmt_money)),
+                    t.broker.clone().into(),
+                ],
+                &keep,
+            ))
         })
         .collect();
-    let header = Row::new(vec![
-        "Date".into(),
-        "Type".into(),
-        right("Qty"),
-        right("Price"),
-        right("Fees"),
-        right("Total"),
-        "Broker".into(),
-    ])
+    let header = Row::new(pick(
+        vec![
+            "Date".into(),
+            "Type".into(),
+            right("Qty"),
+            right("Price"),
+            right("Fees"),
+            right("Total"),
+            "Broker".into(),
+        ],
+        &keep,
+    ))
     .style(theme::dim());
-    let widths = [
-        Constraint::Length(10),
-        Constraint::Length(13),
-        Constraint::Length(9),
-        Constraint::Length(13),
-        Constraint::Length(10),
-        Constraint::Length(15),
-        Constraint::Fill(1),
-    ];
-    let more = txs.len().saturating_sub(8);
-    let title = if more > 0 {
-        format!(
-            "Transactions · {} ({more} older not shown, t: all)",
-            txs.len()
-        )
-    } else {
-        format!("Transactions · {}", txs.len())
+    let count = txs.len();
+    let title = match app.detail_txs.selected() {
+        Some(i) => format!("Transactions · {} of {count}", i + 1),
+        None => format!("Transactions · {count}"),
     };
-    f.render_widget(
-        Table::new(rows, widths)
-            .header(header)
-            .block(super::block(title)),
-        table,
-    );
+    let hint = match app.detail_txs.selected() {
+        Some(_) => " ↵ edit · d delete · Esc unselect ",
+        None if count > 8 => " j/k scroll ",
+        None => " j/k select ",
+    };
+    let table_widget = Table::new(rows, widths(&cols, &keep))
+        .header(header)
+        .block(super::block(title).title_bottom(Line::styled(hint, theme::dim()).right_aligned()))
+        .row_highlight_style(theme::selected())
+        .highlight_symbol("▶ ");
+    f.render_stateful_widget(table_widget, table, &mut app.detail_txs.state);
 }

@@ -1,11 +1,10 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::Stylize;
 use ratatui::widgets::{Cell, Row, Table};
 
-use super::{block, empty, filter_label, right, theme};
+use super::{block, col, empty, fill, filter_label, fit, pick, right, theme, widths};
 use crate::app::App;
-use crate::domain::model::TxKind;
 use crate::num::{fmt_date, fmt_money, fmt_qty};
 
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
@@ -24,61 +23,60 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
         return empty(f, area, &title, hint);
     }
 
+    // Date, ticker, type, quantity and total always show; the rest go as the screen narrows.
+    let cols = [
+        col(10, 0),
+        col(8, 0),
+        col(13, 0),
+        col(9, 0),
+        col(13, 3),
+        col(10, 4),
+        col(15, 0),
+        fill(12, 5),
+        fill(12, 6),
+    ];
+    let keep = fit(area.width, &cols);
     let rows: Vec<Row> = txs
         .iter()
         .map(|t| {
-            let (kind_style, total) = match t.kind {
-                TxKind::Buy => (theme::positive(), Some(t.quantity * t.price + t.fees)),
-                TxKind::Sell => (theme::negative(), Some(t.quantity * t.price - t.fees)),
-                TxKind::Bonus => (theme::warning(), Some(t.quantity * t.price)),
-                TxKind::Split | TxKind::Grouping => (theme::warning(), None),
-            };
-            let price = match t.kind {
-                TxKind::Split | TxKind::Grouping => "—".to_string(),
-                _ => fmt_money(t.price),
-            };
-            Row::new(vec![
-                fmt_date(t.date).into(),
-                t.ticker.clone().bold().into(),
-                Cell::from(t.kind.label()).style(kind_style),
-                right(fmt_qty(t.quantity)),
-                right(price),
-                right(if t.fees.is_zero() {
-                    "—".into()
-                } else {
-                    fmt_money(t.fees)
-                }),
-                right(total.map_or("—".into(), fmt_money)),
-                t.broker.clone().into(),
-                Cell::from(t.note.clone()).style(theme::dim()),
-            ])
+            let (kind_style, price, total) = super::tx_display(t);
+            Row::new(pick(
+                vec![
+                    fmt_date(t.date).into(),
+                    t.ticker.clone().bold().into(),
+                    Cell::from(t.kind.label()).style(kind_style),
+                    right(fmt_qty(t.quantity)),
+                    right(price),
+                    right(if t.fees.is_zero() {
+                        "—".into()
+                    } else {
+                        fmt_money(t.fees)
+                    }),
+                    right(total.map_or("—".into(), fmt_money)),
+                    t.broker.clone().into(),
+                    Cell::from(t.note.clone()).style(theme::dim()),
+                ],
+                &keep,
+            ))
         })
         .collect();
 
-    let header = Row::new(vec![
-        "Date".into(),
-        "Ticker".into(),
-        "Type".into(),
-        right("Qty"),
-        right("Price"),
-        right("Fees"),
-        right("Total"),
-        "Broker".into(),
-        "Note".into(),
-    ])
+    let header = Row::new(pick(
+        vec![
+            "Date".into(),
+            "Ticker".into(),
+            "Type".into(),
+            right("Qty"),
+            right("Price"),
+            right("Fees"),
+            right("Total"),
+            "Broker".into(),
+            "Note".into(),
+        ],
+        &keep,
+    ))
     .style(theme::dim());
-    let widths = [
-        Constraint::Length(10),
-        Constraint::Length(8),
-        Constraint::Length(13),
-        Constraint::Length(9),
-        Constraint::Length(13),
-        Constraint::Length(10),
-        Constraint::Length(15),
-        Constraint::Length(18),
-        Constraint::Fill(1),
-    ];
-    let table = Table::new(rows, widths)
+    let table = Table::new(rows, widths(&cols, &keep))
         .header(header)
         .block(block(title))
         .row_highlight_style(theme::selected())

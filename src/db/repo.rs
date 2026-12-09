@@ -10,6 +10,7 @@ use rust_decimal::Decimal;
 use super::{Db, SERIES_CDI, SERIES_IPCA};
 use crate::domain::fixed_income::Rates;
 use crate::domain::model::*;
+use crate::import::b3::FRACTION_NOTE;
 
 const DATE_FMT: &str = "%Y-%m-%d";
 const DATETIME_FMT: &str = "%Y-%m-%d %H:%M:%S";
@@ -80,18 +81,19 @@ fn insert_or_update_tx(tx: &SqlTx, t: &Transaction, asset_id: i64) -> Result<usi
         t.broker,
         t.note,
         t.import_hash,
+        t.from_ticker,
     ];
     let n = if t.id == 0 {
         tx.execute(
             "INSERT OR IGNORE INTO transactions
-             (asset_id, date, kind, quantity, price, fees, broker, note, import_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (asset_id, date, kind, quantity, price, fees, broker, note, import_hash, from_ticker)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             p,
         )?
     } else {
         tx.execute(
             "UPDATE transactions SET asset_id=?1, date=?2, kind=?3, quantity=?4, price=?5,
-             fees=?6, broker=?7, note=?8, import_hash=?9 WHERE id=?10",
+             fees=?6, broker=?7, note=?8, import_hash=?9, from_ticker=?10 WHERE id=?11",
             params![
                 asset_id,
                 ds(t.date),
@@ -102,6 +104,7 @@ fn insert_or_update_tx(tx: &SqlTx, t: &Transaction, asset_id: i64) -> Result<usi
                 t.broker,
                 t.note,
                 t.import_hash,
+                t.from_ticker,
                 t.id
             ],
         )?
@@ -152,13 +155,14 @@ impl Db {
     pub fn assets(&self) -> Result<Vec<Asset>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, ticker, name, class FROM assets ORDER BY ticker")?;
+            .prepare("SELECT id, ticker, name, class, class_source FROM assets ORDER BY ticker")?;
         let rows = stmt.query_map([], |r| {
             Ok(Asset {
                 id: r.get(0)?,
                 ticker: r.get(1)?,
                 name: r.get(2)?,
                 class: enum_col(r, 3, AssetClass::parse)?,
+                class_source: enum_col(r, 4, ClassSource::parse)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -166,7 +170,7 @@ impl Db {
 
     pub fn update_asset(&self, id: i64, name: &str, class: AssetClass) -> Result<()> {
         self.conn.execute(
-            "UPDATE assets SET name = ?1, class = ?2 WHERE id = ?3",
+            "UPDATE assets SET name = ?1, class = ?2, class_source = 'USER' WHERE id = ?3",
             params![name, class.as_str(), id],
         )?;
         Ok(())
@@ -177,7 +181,7 @@ impl Db {
     pub fn transactions(&self) -> Result<Vec<Transaction>> {
         let mut stmt = self.conn.prepare(
             "SELECT t.id, a.ticker, t.date, t.kind, t.quantity, t.price, t.fees, t.broker, t.note,
-                    t.import_hash
+                    t.import_hash, t.from_ticker
              FROM transactions t JOIN assets a ON a.id = t.asset_id
              ORDER BY t.date DESC, t.id DESC",
         )?;
@@ -193,18 +197,62 @@ impl Db {
                 broker: r.get(7)?,
                 note: r.get(8)?,
                 import_hash: r.get(9)?,
+                from_ticker: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Applies the class B3's listing reports unless the user chose one. Returns the previous
+    /// class when it changed.
+    pub fn set_detected_class(
+        &self,
+        ticker: &str,
+        class: AssetClass,
+    ) -> Result<Option<AssetClass>> {
+        let old: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT class, class_source FROM assets WHERE ticker = ?1",
+                [ticker],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((old, source)) = old else {
+            return Ok(None);
+        };
+        if source == ClassSource::User.as_str() {
+            return Ok(None);
+        }
+        self.conn.execute(
+            "UPDATE assets SET class = ?1, class_source = 'DETECTED' WHERE ticker = ?2",
+            params![class.as_str(), ticker],
+        )?;
+        Ok(AssetClass::parse(&old).filter(|o| *o != class))
+    }
+
     /// Inserts (id == 0) or updates a transaction and sets its asset's class (creating the asset if new).
+    /// A class that differs from the asset's current one (or, for a new asset, from the ticker
+    /// guess) counts as the user's choice.
     pub fn save_transaction(&mut self, t: &Transaction, class: AssetClass) -> Result<()> {
         let tx = self.conn.transaction()?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT class FROM assets WHERE ticker = ?1",
+                [&t.ticker],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let chosen = match current {
+            Some(c) => c != class.as_str(),
+            None => class != AssetClass::guess(&t.ticker),
+        };
         let asset_id = ensure_asset(&tx, &t.ticker, class)?;
         tx.execute(
-            "UPDATE assets SET class = ?1 WHERE id = ?2",
-            params![class.as_str(), asset_id],
+            "UPDATE assets SET class = ?1,
+                    class_source = CASE WHEN ?3 THEN 'USER' ELSE class_source END
+             WHERE id = ?2",
+            params![class.as_str(), asset_id, chosen],
         )?;
         insert_or_update_tx(&tx, t, asset_id)?;
         tx.commit()?;
@@ -425,6 +473,42 @@ impl Db {
     // ---- import -------------------------------------------------------------------------
 
     /// Every import hash already stored, in either transactions or dividends.
+    /// Prices an earlier fraction sale (imported without a price) from its auction payment.
+    /// Returns whether a matching sale was found.
+    pub fn price_fraction_sale(
+        &mut self,
+        ticker: &str,
+        quantity: Decimal,
+        price: Decimal,
+        paid_on: NaiveDate,
+    ) -> Result<bool> {
+        let candidates: Vec<(i64, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT t.id, t.quantity, t.price FROM transactions t
+                 JOIN assets a ON a.id = t.asset_id
+                 WHERE a.ticker = ?1 AND t.kind = 'SELL' AND t.date <= ?2 AND t.note LIKE ?3
+                 ORDER BY t.date DESC",
+            )?;
+            stmt.query_map(
+                params![ticker, ds(paid_on), format!("{FRACTION_NOTE}%")],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        let dec = |s: &str| s.parse::<Decimal>().unwrap_or_default();
+        let Some((id, _, _)) = candidates
+            .iter()
+            .find(|(_, q, p)| dec(q) == quantity && dec(p).is_zero())
+        else {
+            return Ok(false);
+        };
+        self.conn.execute(
+            "UPDATE transactions SET price = ?1, note = ?2 WHERE id = ?3",
+            params![price.to_string(), FRACTION_NOTE, id],
+        )?;
+        Ok(true)
+    }
+
     pub fn existing_hashes(&self) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT import_hash FROM transactions WHERE import_hash IS NOT NULL
@@ -478,6 +562,7 @@ mod tests {
             broker: "XP".into(),
             note: String::new(),
             import_hash: hash.map(String::from),
+            from_ticker: None,
         }
     }
 
@@ -496,6 +581,131 @@ mod tests {
 
         db.delete_transaction(stored[0].id).unwrap();
         assert!(db.transactions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn detected_class_never_overrides_the_users() {
+        use AssetClass::*;
+        let mut db = Db::in_memory().unwrap();
+        let class = |db: &Db, t: &str| {
+            let a = db
+                .assets()
+                .unwrap()
+                .into_iter()
+                .find(|a| a.ticker == t)
+                .unwrap();
+            (a.class, a.class_source)
+        };
+        let mut t = buy(None);
+        t.ticker = "TAEE11".into();
+        db.save_transaction(&t, Fii).unwrap();
+        assert_eq!(class(&db, "TAEE11"), (Fii, ClassSource::Guess));
+
+        assert_eq!(db.set_detected_class("TAEE11", Stock).unwrap(), Some(Fii));
+        assert_eq!(
+            db.set_detected_class("TAEE11", Stock).unwrap(),
+            None,
+            "unchanged"
+        );
+        assert_eq!(class(&db, "TAEE11"), (Stock, ClassSource::Detected));
+
+        let id = db.assets().unwrap()[0].id;
+        db.update_asset(id, "", Etf).unwrap();
+        assert_eq!(db.set_detected_class("TAEE11", Stock).unwrap(), None);
+        assert_eq!(class(&db, "TAEE11"), (Etf, ClassSource::User));
+
+        // Picking something other than the guess in the transaction form is a choice too.
+        t.ticker = "KLBN11".into();
+        db.save_transaction(&t, Stock).unwrap();
+        assert_eq!(class(&db, "KLBN11"), (Stock, ClassSource::User));
+        // Saving again with the class it already has keeps a detected class detected.
+        t.ticker = "VALE3".into();
+        db.save_transaction(&t, Stock).unwrap();
+        db.set_detected_class("VALE3", Stock).unwrap();
+        db.save_transaction(&t, Stock).unwrap();
+        assert_eq!(class(&db, "VALE3"), (Stock, ClassSource::Detected));
+    }
+
+    #[test]
+    fn auction_payment_prices_an_earlier_fraction_sale() {
+        let mut db = Db::in_memory().unwrap();
+        let mut sale = buy(None);
+        sale.kind = TxKind::Sell;
+        sale.quantity = dec!(0.31);
+        sale.price = Decimal::ZERO;
+        sale.note = format!("{FRACTION_NOTE} — priced when the auction payment is imported");
+        db.save_transaction(&sale, AssetClass::Fii).unwrap();
+        let day = sale.date;
+
+        assert!(
+            !db.price_fraction_sale("HGLG11", dec!(0.5), dec!(68), day)
+                .unwrap(),
+            "other qty"
+        );
+        assert!(
+            !db.price_fraction_sale("HGLG11", dec!(0.31), dec!(68), day.pred_opt().unwrap())
+                .unwrap(),
+            "paid before the sale"
+        );
+        assert!(
+            db.price_fraction_sale("HGLG11", dec!(0.31), dec!(67.979), day)
+                .unwrap()
+        );
+        let t = &db.transactions().unwrap()[0];
+        assert_eq!((t.price, t.note.as_str()), (dec!(67.979), FRACTION_NOTE));
+        assert!(
+            !db.price_fraction_sale("HGLG11", dec!(0.31), dec!(67.979), day)
+                .unwrap(),
+            "already priced"
+        );
+    }
+
+    #[test]
+    fn receipt_proventos_move_to_the_main_ticker() {
+        let mut db = Db::in_memory().unwrap();
+        let div = |ticker: &str, hash: &str| Dividend {
+            id: 0,
+            ticker: ticker.into(),
+            pay_date: d(2023, 7, 14),
+            kind: DividendKind::Rendimento,
+            gross: dec!(6.60),
+            tax: Decimal::ZERO,
+            import_hash: Some(hash.into()),
+        };
+        db.save_transaction(&buy(None), AssetClass::Fii).unwrap(); // HGLG11
+        let rows = [
+            ("HGLG14", "mov|2023-07-14|RENDIMENTO|HGLG14|6.60|XP|1"),
+            ("HGLG11", "mov|2023-07-14|RENDIMENTO|HGLG11|6.60|XP|1"),
+            ("IRIM15", "mov|2023-07-14|RENDIMENTO|IRIM15|6.60|XP|1"),
+        ];
+        db.import(&[], &rows.map(|(t, h)| div(t, h))).unwrap();
+
+        db.conn
+            .execute_batch(include_str!("receipt_dividends.sql"))
+            .unwrap();
+
+        let tickers: Vec<String> = db.assets().unwrap().into_iter().map(|a| a.ticker).collect();
+        assert_eq!(tickers, ["HGLG11", "IRIM11"], "receipt assets are gone");
+        let mut hashes: Vec<(String, String)> = db
+            .dividends()
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.ticker, d.import_hash.unwrap()))
+            .collect();
+        hashes.sort();
+        let h = |t: &str, h: &str| (t.to_string(), h.to_string());
+        assert_eq!(
+            hashes,
+            [
+                h("HGLG11", "mov|2023-07-14|RENDIMENTO|HGLG11|6.60|XP|1"),
+                h(
+                    "HGLG11",
+                    "mov|2023-07-14|RENDIMENTO|HGLG11|6.60|XP|1|receipt"
+                ),
+                h("IRIM11", "mov|2023-07-14|RENDIMENTO|IRIM11|6.60|XP|1"),
+            ],
+            "hashes follow the ticker without colliding"
+        );
     }
 
     #[test]

@@ -9,11 +9,11 @@ use ratatui::widgets::{Bar, BarChart, BarGroup, Cell, Paragraph, Row, Table};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-use super::{block, pnl_cell, right, theme};
+use super::{block, card, col, fill, fit, pick, pnl_cell, right, theme, widths};
 use crate::app::App;
 use crate::domain::fixed_income::Status;
 use crate::domain::model::AssetClass;
-use crate::num::{fmt_money, fmt_pct, fmt_signed_money};
+use crate::num::{fmt_money, fmt_pct, fmt_qty, fmt_signed_money};
 
 struct Totals {
     equity: Decimal,
@@ -49,21 +49,6 @@ fn totals(app: &App, today: NaiveDate) -> Totals {
             .sum(),
         fixed_income,
     }
-}
-
-fn card(
-    f: &mut Frame,
-    area: Rect,
-    title: &str,
-    value: String,
-    style: ratatui::style::Style,
-    sub: Option<String>,
-) {
-    let mut lines = vec![Line::styled(value, style.bold())];
-    if let Some(s) = sub {
-        lines.push(Line::styled(s, theme::dim()));
-    }
-    f.render_widget(Paragraph::new(lines).block(block(title)), area);
 }
 
 pub fn draw(f: &mut Frame, area: Rect, app: &App) {
@@ -236,6 +221,9 @@ fn draw_allocation(f: &mut Frame, area: Rect, app: &App, t: &Totals) {
 
 struct Item {
     name: String,
+    /// Shares held; none for fixed income and group totals.
+    qty: Option<Decimal>,
+    avg: Option<Decimal>,
     price: Option<Decimal>,
     value: Decimal,
     day: Option<Decimal>,
@@ -247,6 +235,8 @@ impl Item {
     fn of(p: &crate::domain::portfolio::Position) -> Item {
         Item {
             name: p.ticker.clone(),
+            qty: Some(p.quantity),
+            avg: Some(p.avg_price()),
             price: p.last_price,
             value: p.market_value(),
             day: p.day_change_pct(),
@@ -291,6 +281,8 @@ fn groups(app: &App) -> Vec<Group> {
         .filter(|(_, v)| v.status != Status::Redeemed)
         .map(|(f, v)| Item {
             name: f.name.clone(),
+            qty: None,
+            avg: None,
             price: None,
             value: v.gross,
             day: None,
@@ -337,20 +329,32 @@ fn draw_top_positions(f: &mut Frame, area: Rect, app: &App, equity: Decimal) {
             v / equity * Decimal::ONE_HUNDRED
         }
     };
-    let widths = [
-        Constraint::Length(22),
-        Constraint::Length(12),
-        Constraint::Length(15),
-        Constraint::Length(7),
-        Constraint::Fill(1),
-        Constraint::Length(9),
-        Constraint::Length(15),
-        Constraint::Length(9),
+    // Name, value and P&L always show; on narrow screens the day change, weight and bars go
+    // before quantity, average and price.
+    const BAR: usize = 6;
+    let cols = [
+        col(18, 0),
+        col(9, 3),
+        col(12, 4),
+        col(12, 5),
+        col(15, 0),
+        col(7, 7),
+        fill(4, 6),
+        col(9, 8),
+        col(15, 0),
+        col(9, 2),
     ];
-    // Bars fill the leftover column width, the biggest row (a class total when grouped)
-    // getting the full width. 2 borders + 7 column gaps, 1 spare cell.
-    let fixed: u16 = 22 + 12 + 15 + 7 + 9 + 15 + 9 + 2 + 7 + 1;
-    let bar_w = area.width.saturating_sub(fixed).max(4) as f64;
+    let keep = fit(area.width, &cols);
+    // Bars fill the leftover width, the biggest row (a class total when grouped) getting all of
+    // it: everything but the other shown columns, their gaps, the borders and a spare cell.
+    let others: u16 = cols
+        .iter()
+        .zip(&keep)
+        .enumerate()
+        .filter(|(i, (_, k))| **k && *i != BAR)
+        .map(|(_, (c, _))| c.min + 1)
+        .sum();
+    let bar_w = area.width.saturating_sub(others + 3).max(4) as f64;
     let biggest = if app.top_by_class {
         groups(app).first().map(|g| g.value)
     } else {
@@ -367,16 +371,21 @@ fn draw_top_positions(f: &mut Frame, area: Rect, app: &App, equity: Decimal) {
         Cell::from(Span::styled("▆".repeat(n), Style::new().fg(color)))
     };
     let row = |name: Cell<'static>, i: &Item, color: Color| {
-        Row::new(vec![
-            name,
-            right(i.price.map_or(String::new(), fmt_money)),
-            right(fmt_money(i.value)),
-            right(crate::num::fmt_fixed(weight(i.value), 1) + "%"),
-            bar(i.value, color),
-            pnl_cell(i.day, fmt_pct),
-            pnl_cell(i.pnl, fmt_signed_money),
-            pnl_cell(i.pnl_pct, fmt_pct),
-        ])
+        Row::new(pick(
+            vec![
+                name,
+                right(i.qty.map_or(String::new(), fmt_qty)),
+                right(i.avg.map_or(String::new(), fmt_money)),
+                right(i.price.map_or(String::new(), fmt_money)),
+                right(fmt_money(i.value)),
+                right(crate::num::fmt_fixed(weight(i.value), 1) + "%"),
+                bar(i.value, color),
+                pnl_cell(i.day, fmt_pct),
+                pnl_cell(i.pnl, fmt_signed_money),
+                pnl_cell(i.pnl_pct, fmt_pct),
+            ],
+            &keep,
+        ))
     };
     let capacity = area.height.saturating_sub(3) as usize;
 
@@ -389,6 +398,8 @@ fn draw_top_positions(f: &mut Frame, area: Rect, app: &App, equity: Decimal) {
             let cost = g.value - pnl;
             let total = Item {
                 name: g.label.to_string(),
+                qty: None,
+                avg: None,
                 price: None,
                 value: g.value,
                 day: None,
@@ -404,9 +415,10 @@ fn draw_top_positions(f: &mut Frame, area: Rect, app: &App, equity: Decimal) {
                 rows.push(row(format!("  {}", i.name).into(), i, g.color));
             }
             if g.items.len() > k {
-                rows.push(Row::new(vec![
-                    Cell::from(format!("  … {} more", g.items.len() - k)).style(theme::dim()),
-                ]));
+                rows.push(Row::new(pick(
+                    vec![Cell::from(format!("  … {} more", g.items.len() - k)).style(theme::dim())],
+                    &keep,
+                )));
             }
         }
         rows.truncate(capacity);
@@ -428,16 +440,21 @@ fn draw_top_positions(f: &mut Frame, area: Rect, app: &App, equity: Decimal) {
         ("Largest positions", rows)
     };
 
-    let header = Row::new(vec![
-        "Name".into(),
-        right("Price"),
-        right("Value"),
-        right("Weight"),
-        "".into(),
-        right("Day"),
-        right("P&L"),
-        right("P&L %"),
-    ])
+    let header = Row::new(pick(
+        vec![
+            "Name".into(),
+            right("Qty"),
+            right("Avg price"),
+            right("Price"),
+            right("Value"),
+            right("Weight"),
+            "".into(),
+            right("Day"),
+            right("P&L"),
+            right("P&L %"),
+        ],
+        &keep,
+    ))
     .style(theme::dim());
     let other = if app.top_by_class {
         "overall"
@@ -445,7 +462,7 @@ fn draw_top_positions(f: &mut Frame, area: Rect, app: &App, equity: Decimal) {
         "by class"
     };
     f.render_widget(
-        Table::new(rows, widths).header(header).block(
+        Table::new(rows, widths(&cols, &keep)).header(header).block(
             block(title)
                 .title_bottom(Line::styled(format!(" c: {other} "), theme::dim()).right_aligned()),
         ),

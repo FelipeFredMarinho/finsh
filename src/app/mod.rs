@@ -200,6 +200,8 @@ pub struct Preview {
     pub divs: Vec<Dividend>,
     pub duplicates: usize,
     pub skipped: BTreeMap<String, usize>,
+    /// Auction payments that price fraction sales imported from earlier files.
+    pub auctions: Vec<b3::FractionAuction>,
     pub view: ListView,
 }
 
@@ -227,10 +229,14 @@ pub struct App {
     pub top_by_class: bool,
     /// Positions: ticker whose detail screen is open.
     pub detail: Option<String>,
+    /// Positions: selection in the detail screen's transaction list.
+    pub detail_txs: ListView,
     /// Positions: show the chart panel under the table.
     pub show_chart: bool,
     pub txs: ListView,
     pub divs: ListView,
+    /// Dividends: year shown in the monthly chart.
+    pub div_year: i32,
     pub fis: ListView,
     pub import: ImportView,
 
@@ -243,6 +249,10 @@ pub struct App {
     /// (holidays, tickers listed after the first trade) is not re-requested every tick.
     history_requested: HashMap<String, Instant>,
     history_errors: HashMap<String, String>,
+    /// Closed positions whose class was already sent for detection this session.
+    classify_requested: HashSet<String>,
+    /// "TAEE11 → Stock" notes from class detection, shown once the refresh settles.
+    reclassified: Vec<String>,
 }
 
 fn today() -> NaiveDate {
@@ -314,9 +324,11 @@ impl App {
             show_closed: false,
             top_by_class: false,
             detail: None,
+            detail_txs: ListView::default(),
             show_chart: false,
             txs: ListView::default(),
             divs: ListView::default(),
+            div_year: today().year(),
             fis: ListView::default(),
             import: ImportView::default(),
             quotes_pending: false,
@@ -326,6 +338,8 @@ impl App {
             history_pending: HashSet::new(),
             history_requested: HashMap::new(),
             history_errors: HashMap::new(),
+            classify_requested: HashSet::new(),
+            reclassified: Vec::new(),
         };
         app.reload()?;
         Ok(app)
@@ -364,6 +378,10 @@ impl App {
         self.txs.clamp(nt);
         self.divs.clamp(nd);
         self.fis.clamp(nf);
+        if self.detail_txs.selected().is_some() {
+            let n = self.detail_tx_list().len();
+            self.detail_txs.clamp(n);
+        }
     }
 
     pub fn visible_positions(&self) -> Vec<&Position> {
@@ -440,6 +458,20 @@ impl App {
             self.quote_errors.clear();
             self.market.request(Request::Quotes(tickers));
         }
+        // Closed positions get no quotes; check their guessed class once per session.
+        let open: HashSet<&str> = self.data.report.open().map(|p| p.ticker.as_str()).collect();
+        let unchecked: Vec<String> = self
+            .data
+            .assets
+            .iter()
+            .filter(|a| a.class_source == ClassSource::Guess && !open.contains(a.ticker.as_str()))
+            .filter(|a| !self.classify_requested.contains(&a.ticker))
+            .map(|a| a.ticker.clone())
+            .collect();
+        if !unchecked.is_empty() {
+            self.classify_requested.extend(unchecked.iter().cloned());
+            self.market.request(Request::Classify(unchecked));
+        }
 
         let today = today();
         let mut wanted = Vec::new();
@@ -490,6 +522,24 @@ impl App {
                         self.error(format!("saving quote: {e:#}"));
                     }
                     self.data.quotes.insert(q.ticker.clone(), q);
+                }
+                Update::Classified { ticker, class } => {
+                    match self.db.set_detected_class(&ticker, class) {
+                        Ok(changed) => {
+                            if let Some(a) =
+                                self.data.assets.iter_mut().find(|a| a.ticker == ticker)
+                                && a.class_source != ClassSource::User
+                            {
+                                a.class = class;
+                                a.class_source = ClassSource::Detected;
+                            }
+                            if changed.is_some() {
+                                self.reclassified
+                                    .push(format!("{ticker} → {}", class.label()));
+                            }
+                        }
+                        Err(e) => self.error(format!("saving asset class: {e:#}")),
+                    }
                 }
                 Update::QuoteFailed { ticker, error } => {
                     self.quote_errors.push(format!("{ticker}: {error}"))
@@ -542,6 +592,13 @@ impl App {
         if changed {
             self.recompute();
         }
+        if !self.reclassified.is_empty()
+            && !self.quotes_pending
+            && self.status.as_ref().is_none_or(|s| s.level != Level::Error)
+        {
+            let list = std::mem::take(&mut self.reclassified).join(", ");
+            self.ok(format!("Class updated from the B3 listing: {list}"));
+        }
         self.ensure_history();
         if self.last_refresh.is_none_or(|t| t.elapsed() > AUTO_REFRESH) {
             self.refresh_market();
@@ -579,14 +636,7 @@ impl App {
         {
             return;
         }
-        let Some(first) = self
-            .data
-            .txs
-            .iter()
-            .filter(|t| t.ticker == ticker)
-            .map(|t| t.date)
-            .min()
-        else {
+        let Some((first, sold_out)) = portfolio::holding_period(&ticker, &self.data.txs) else {
             return;
         };
         let today = today();
@@ -594,25 +644,26 @@ impl App {
         while !calendar::is_business_day(last_session) {
             last_session = last_session - Days::new(1);
         }
+        let to = sold_out.map_or(last_session, |d| d.min(last_session));
         let cache = self.data.history.get(&ticker);
         let from = match cache.and_then(|c| Some((*c.first_key_value()?.0, *c.last_key_value()?.0)))
         {
-            // Starts within a week of the first trade: only the tail is missing.
+            // Starts within a week of the period: only the tail can be missing.
             Some((lo, hi)) if lo <= first + Days::new(7) => {
-                if hi >= last_session {
+                if hi >= to {
                     return;
                 }
                 hi + Days::new(1)
             }
             _ => first,
         };
-        if from >= today {
+        if from > to {
             return;
         }
         self.history_requested
             .insert(ticker.clone(), Instant::now());
         self.history_pending.insert(ticker.clone());
-        self.market.request(Request::History { ticker, from });
+        self.market.request(Request::History { ticker, from, to });
     }
 
     /// Invested vs. value per day, ending with today's quote.
@@ -695,10 +746,51 @@ impl App {
         }
     }
 
+    /// Transactions of the ticker on the detail screen, newest first.
+    pub fn detail_tx_list(&self) -> Vec<&Transaction> {
+        let ticker = self.detail.as_deref().unwrap_or_default();
+        self.data
+            .txs
+            .iter()
+            .filter(|t| t.ticker == ticker)
+            .collect()
+    }
+
+    fn open_detail(&mut self, ticker: Option<String>) {
+        self.detail = ticker;
+        self.detail_txs = ListView::default();
+    }
+
     /// Keys on the position detail screen.
     fn detail_key(&mut self, code: KeyCode) {
+        let len = self.detail_tx_list().len();
+        // The list starts without a selection; the first step down lands on the newest row.
+        if self.detail_txs.selected().is_none()
+            && matches!(code, KeyCode::Down | KeyCode::Char('j'))
+        {
+            self.detail_txs.clamp(len);
+            return;
+        }
+        if self.detail_txs.navigate(code, len) {
+            return;
+        }
+        let selected = self
+            .detail_txs
+            .selected()
+            .and_then(|i| self.detail_tx_list().get(i).map(|t| (*t).clone()));
         match code {
-            KeyCode::Esc | KeyCode::Backspace => self.detail = None,
+            KeyCode::Esc if selected.is_some() => self.detail_txs.state.select(None),
+            KeyCode::Esc | KeyCode::Backspace => self.open_detail(None),
+            KeyCode::Enter => {
+                if let Some(t) = selected {
+                    self.edit_transaction(&t);
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(t) = selected {
+                    self.confirm_delete_transaction(&t);
+                }
+            }
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') => {
                 // Step through positions in table order, keeping the table selection in sync.
                 let tickers: Vec<String> = self
@@ -716,9 +808,9 @@ impl App {
                 } else {
                     (cur + 1).min(tickers.len().saturating_sub(1))
                 };
-                if let Some(t) = tickers.get(next) {
+                if let Some(t) = tickers.get(next).cloned() {
                     self.positions.state.select(Some(next));
-                    self.detail = Some(t.clone());
+                    self.open_detail(Some(t));
                 }
             }
             _ => {
@@ -764,7 +856,14 @@ impl App {
     }
 
     fn tab_key(&mut self, key: KeyEvent) {
-        let code = key.code;
+        // Vim-style: l goes in (Enter) and h goes back (Esc), except where h/l already move
+        // between positions.
+        let code = match key.code {
+            _ if self.tab == Tab::Positions && self.detail.is_some() => key.code,
+            KeyCode::Char('l') => KeyCode::Enter,
+            KeyCode::Char('h') => KeyCode::Esc,
+            other => other,
+        };
         match self.tab {
             Tab::Dashboard => {
                 if code == KeyCode::Char('c') {
@@ -789,7 +888,7 @@ impl App {
                     }
                     KeyCode::Char('c') => self.show_chart = !self.show_chart,
                     KeyCode::Char('w') => self.show_warnings(),
-                    KeyCode::Enter => self.detail = selected,
+                    KeyCode::Enter => self.open_detail(selected),
                     _ => self.position_action(code, selected),
                 }
             }
@@ -809,26 +908,12 @@ impl App {
                     }
                     KeyCode::Char('e') | KeyCode::Enter => {
                         if let Some(t) = selected {
-                            let class = self
-                                .data
-                                .asset(&t.ticker)
-                                .map_or(AssetClass::guess(&t.ticker), |a| a.class);
-                            self.modal =
-                                Some(Modal::Form(forms::transaction_form(Some(&t), "", class)));
+                            self.edit_transaction(&t);
                         }
                     }
                     KeyCode::Char('d') | KeyCode::Delete => {
                         if let Some(t) = selected {
-                            self.modal = Some(Modal::Confirm {
-                                message: format!(
-                                    "Delete {} of {} {} on {}?",
-                                    t.kind.label().to_lowercase(),
-                                    crate::num::fmt_qty(t.quantity),
-                                    t.ticker,
-                                    crate::num::fmt_date(t.date)
-                                ),
-                                action: Delete::Transaction(t.id),
-                            });
+                            self.confirm_delete_transaction(&t);
                         }
                     }
                     KeyCode::Char('/') => self.txs.editing = true,
@@ -840,6 +925,19 @@ impl App {
                 }
             }
             Tab::Dividends => {
+                if matches!(code, KeyCode::Left | KeyCode::Right) {
+                    let first = self
+                        .data
+                        .divs
+                        .iter()
+                        .map(|d| d.pay_date.year())
+                        .min()
+                        .unwrap_or(today().year());
+                    let step = if code == KeyCode::Left { -1 } else { 1 };
+                    self.div_year =
+                        (self.div_year + step).clamp(first.min(today().year()), today().year());
+                    return;
+                }
                 let len = self.visible_divs().len();
                 if self.divs.navigate(code, len) {
                     return;
@@ -926,6 +1024,27 @@ impl App {
                 _ => {}
             },
         }
+    }
+
+    fn edit_transaction(&mut self, t: &Transaction) {
+        let class = self
+            .data
+            .asset(&t.ticker)
+            .map_or(AssetClass::guess(&t.ticker), |a| a.class);
+        self.modal = Some(Modal::Form(forms::transaction_form(Some(t), "", class)));
+    }
+
+    fn confirm_delete_transaction(&mut self, t: &Transaction) {
+        self.modal = Some(Modal::Confirm {
+            message: format!(
+                "Delete {} of {} {} on {}?",
+                t.kind.label().to_lowercase(),
+                crate::num::fmt_qty(t.quantity),
+                t.ticker,
+                crate::num::fmt_date(t.date)
+            ),
+            action: Delete::Transaction(t.id),
+        });
     }
 
     fn new_transaction(&mut self, ticker: &str) {
@@ -1158,6 +1277,7 @@ impl App {
             divs,
             duplicates,
             skipped: parsed.skipped,
+            auctions: parsed.auctions,
             view,
         });
     }
@@ -1166,7 +1286,7 @@ impl App {
         let Some(p) = self.import.preview.take() else {
             return;
         };
-        if p.txs.is_empty() && p.divs.is_empty() {
+        if p.txs.is_empty() && p.divs.is_empty() && p.auctions.is_empty() {
             return self.set_status(Level::Info, "Nothing new to import");
         }
         let known: HashSet<String> = self.data.assets.iter().map(|a| a.ticker.clone()).collect();
@@ -1177,16 +1297,27 @@ impl App {
             .chain(p.divs.iter().map(|d| &d.ticker))
             .filter(|t| !known.contains(*t))
             .collect();
-        match self
-            .db
-            .import(&p.txs, &p.divs)
-            .and_then(|o| self.reload().map(|_| o))
-        {
+        let mut priced = 0;
+        let result = self.db.import(&p.txs, &p.divs).and_then(|o| {
+            for a in &p.auctions {
+                if self
+                    .db
+                    .price_fraction_sale(&a.ticker, a.quantity, a.price, a.date)?
+                {
+                    priced += 1;
+                }
+            }
+            self.reload().map(|_| o)
+        });
+        match result {
             Ok(o) => {
                 let mut msg = format!(
                     "Imported {} transactions and {} dividends",
                     o.transactions, o.dividends
                 );
+                if priced > 0 {
+                    msg.push_str(&format!(" · priced {priced} fraction sales"));
+                }
                 if !new_tickers.is_empty() {
                     msg.push_str(&format!(
                         " · {} new assets with guessed classes — check them in Positions (e)",
@@ -1215,7 +1346,7 @@ fn help(db_path: &Path) -> Modal {
         "  ?                       this help        q / Ctrl-C   quit",
         "",
         "Tables",
-        "  ↑↓ / j k / PgUp PgDn / g G   move",
+        "  ↑↓ / j k / PgUp PgDn / g G   move      l / h   same as Enter / Esc",
         "  a add   e edit   d delete   / filter by ticker   Esc clear filter",
         "",
         "Dashboard",
@@ -1227,10 +1358,15 @@ fn help(db_path: &Path) -> Modal {
         "  v  add dividend   e  edit asset class/name   s  change sort",
         "  z  show/hide closed positions               w  data warnings",
         "  In details: ←→ previous/next position, Esc back",
+        "              j k select a transaction, Enter edit it, d delete it",
+        "",
+        "Dividends",
+        "  ←→  year shown in the monthly chart (bars split by asset class)",
         "",
         "Import",
         "  Enter  type the path to a B3 export (.xlsx or .csv), Tab completes",
         "  Enter  on the preview to import, Esc to discard",
+        "  Renamed/merged tickers: add a Ticker change transaction (From ticker = old one)",
         "",
         "Numbers accept 1.234,56 or 1234.56; dates dd/mm/yyyy.",
     ];

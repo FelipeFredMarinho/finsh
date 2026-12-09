@@ -104,14 +104,18 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let hints = match app.tab {
         Tab::Dashboard => "c positions by class/overall · r refresh · ? help · q quit",
+        Tab::Positions if app.detail_txs.selected().is_some() => {
+            "↵ edit transaction · d delete · j/k move · Esc unselect · ←→ previous/next position"
+        }
         Tab::Positions if app.detail.is_some() => {
-            "Esc back · ←→ previous/next · t all transactions · a add tx · v add dividend · e edit asset · ? help"
+            "Esc back · ←→ previous/next · j/k transactions · t all transactions · a add tx · v add dividend · e edit asset"
         }
         Tab::Positions => {
             "↵ details · c chart · t transactions · a add tx · v add dividend · e edit asset · s sort · z closed · w warnings"
         }
-        Tab::Transactions | Tab::Dividends => {
-            "a add · e edit · d delete · / filter · Esc clear filter · ? help"
+        Tab::Transactions => "a add · e edit · d delete · / filter · Esc clear filter · ? help",
+        Tab::Dividends => {
+            "←→ chart year · a add · e edit · d delete · / filter · Esc clear filter · ? help"
         }
         Tab::FixedIncome => "a add · e edit/redeem · d delete · r refresh CDI/IPCA · ? help",
         Tab::Import if app.import.preview.is_some() => "↵ import · Esc discard",
@@ -180,10 +184,129 @@ pub(crate) fn pnl_cell<'a>(v: Option<Decimal>, fmt: fn(Decimal) -> String) -> Ce
     Cell::from(Line::from(text).alignment(Alignment::Right)).style(theme::pnl(v))
 }
 
+/// A bordered box with one big value and an optional dim line under it.
+pub(crate) fn card(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    value: String,
+    style: ratatui::style::Style,
+    sub: Option<String>,
+) {
+    let mut lines = vec![Line::styled(value, style.bold())];
+    if let Some(s) = sub {
+        lines.push(Line::styled(s, theme::dim()));
+    }
+    f.render_widget(Paragraph::new(lines).block(block(title)), area);
+}
+
 pub(crate) fn block(title: impl Into<String>) -> Block<'static> {
     Block::bordered()
         .title(Span::styled(format!(" {} ", title.into()), theme::header()))
         .border_style(theme::dim())
+}
+
+/// How a transaction shows in tables: type color, price column and total.
+pub(crate) fn tx_display(
+    t: &crate::domain::model::Transaction,
+) -> (ratatui::style::Style, String, Option<Decimal>) {
+    use crate::domain::model::TxKind;
+    match t.kind {
+        TxKind::Buy => (
+            theme::positive(),
+            crate::num::fmt_money(t.price),
+            Some(t.quantity * t.price + t.fees),
+        ),
+        TxKind::Sell => (
+            theme::negative(),
+            crate::num::fmt_money(t.price),
+            Some(t.quantity * t.price - t.fees),
+        ),
+        TxKind::Bonus => (
+            theme::warning(),
+            crate::num::fmt_money(t.price),
+            Some(t.quantity * t.price),
+        ),
+        TxKind::Split | TxKind::Grouping => (theme::warning(), "—".into(), None),
+        TxKind::Conversion => (
+            theme::accent(),
+            format!("← {}", t.from_ticker.as_deref().unwrap_or("?")),
+            None,
+        ),
+    }
+}
+
+/// A table column: its width and how early it goes when the table doesn't fit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Col {
+    pub width: Constraint,
+    /// Narrowest width worth showing (the full width for fixed columns).
+    pub min: u16,
+    /// Columns go from the highest number down when space runs out; 0 always stays.
+    pub drop: u8,
+}
+
+/// A fixed-width column.
+pub(crate) const fn col(width: u16, drop: u8) -> Col {
+    Col {
+        width: Constraint::Length(width),
+        min: width,
+        drop,
+    }
+}
+
+/// A column that takes the leftover width, shown while it gets at least `min`.
+pub(crate) const fn fill(min: u16, drop: u8) -> Col {
+    Col {
+        width: Constraint::Fill(1),
+        min,
+        drop,
+    }
+}
+
+/// Which columns to show in a bordered table `width` cells wide. Rather than letting the layout
+/// squeeze every column (which cut dates like 07/06/2022 to 07/06/20), the least important
+/// columns are left out until the rest fit at full width.
+pub(crate) fn fit(width: u16, cols: &[Col]) -> Vec<bool> {
+    // Borders and the "▶ " selection marker.
+    const OVERHEAD: u16 = 4;
+    let mut keep = vec![true; cols.len()];
+    loop {
+        let shown: Vec<&Col> = cols
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(c, _)| c)
+            .collect();
+        let need: u16 = shown.iter().map(|c| c.min).sum::<u16>()
+            + shown.len().saturating_sub(1) as u16
+            + OVERHEAD;
+        if need <= width {
+            return keep;
+        }
+        let next = (0..cols.len())
+            .filter(|&i| keep[i] && cols[i].drop > 0)
+            .max_by_key(|&i| (cols[i].drop, i));
+        match next {
+            Some(i) => keep[i] = false,
+            None => return keep,
+        }
+    }
+}
+
+/// The items of the columns being shown.
+pub(crate) fn pick<T>(items: Vec<T>, keep: &[bool]) -> Vec<T> {
+    items
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| **k)
+        .map(|(t, _)| t)
+        .collect()
+}
+
+/// Constraints of the columns being shown.
+pub(crate) fn widths(cols: &[Col], keep: &[bool]) -> Vec<Constraint> {
+    pick(cols.iter().map(|c| c.width).collect(), keep)
 }
 
 /// Centered hint shown inside an empty table area.
@@ -205,5 +328,32 @@ pub(crate) fn filter_label(filter: &str, editing: bool) -> String {
         (_, true) => format!(" · filter: {filter}▏"),
         (false, false) => format!(" · filter: {filter}"),
         (true, false) => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_tables_drop_columns_instead_of_squeezing() {
+        let cols = [col(10, 0), col(8, 0), col(15, 2), col(13, 1), fill(10, 3)];
+        // 10+8+15+13+10 + 4 gaps + 4 overhead = 64
+        assert_eq!(fit(64, &cols), [true; 5]);
+        assert_eq!(
+            fit(63, &cols),
+            [true, true, true, true, false],
+            "fill goes first"
+        );
+        assert_eq!(fit(50, &cols), [true, true, false, true, false]);
+        assert_eq!(
+            fit(10, &cols),
+            [true, true, false, false, false],
+            "drop 0 always stays"
+        );
+        assert_eq!(
+            pick(vec!['a', 'b', 'c', 'd', 'e'], &fit(50, &cols)),
+            ['a', 'b', 'd']
+        );
     }
 }

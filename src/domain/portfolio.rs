@@ -1,6 +1,6 @@
 //! Position calculation using the Brazilian average-cost method (preço médio).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -104,14 +104,25 @@ impl Report {
 /// Putting buys first keeps day trades from looking like oversells.
 fn same_day_rank(kind: TxKind) -> u8 {
     match kind {
-        TxKind::Split | TxKind::Grouping | TxKind::Bonus => 0,
+        TxKind::Split | TxKind::Grouping | TxKind::Bonus | TxKind::Conversion => 0,
         TxKind::Buy => 1,
         TxKind::Sell => 2,
     }
 }
 
 /// Applies one transaction to a position, recording data problems in `warnings`.
+/// Ticker changes involve two positions and go through [`replay`].
 fn apply(pos: &mut Position, tx: &Transaction, warnings: &mut Vec<String>) {
+    if matches!(tx.kind, TxKind::Buy | TxKind::Sell) && tx.price.is_zero() {
+        warnings.push(format!(
+            "{}: {} of {} on {} has no price — B3's export leaves out subscription and \
+             fraction-auction prices; edit it in Transactions",
+            tx.ticker,
+            tx.kind.label().to_lowercase(),
+            tx.quantity.normalize(),
+            tx.date.format("%d/%m/%Y"),
+        ));
+    }
     match tx.kind {
         TxKind::Buy => {
             pos.total_cost += tx.quantity * tx.price + tx.fees;
@@ -157,7 +168,76 @@ fn apply(pos: &mut Position, tx: &Transaction, warnings: &mut Vec<String>) {
             pos.quantity += tx.quantity;
             pos.total_cost += tx.quantity * tx.price;
         }
+        // Only the receiving side; `replay` moves the cost from the old ticker.
+        TxKind::Conversion => pos.quantity += tx.quantity,
     }
+}
+
+/// Applies one transaction to the positions it touches. A ticker change closes the old
+/// position without realizing anything and carries its cost basis to the new ticker.
+fn replay(
+    positions: &mut BTreeMap<String, Position>,
+    tx: &Transaction,
+    warnings: &mut Vec<String>,
+    class: &dyn Fn(&str) -> AssetClass,
+) {
+    fn entry<'a>(
+        positions: &'a mut BTreeMap<String, Position>,
+        t: &str,
+        class: &dyn Fn(&str) -> AssetClass,
+    ) -> &'a mut Position {
+        positions
+            .entry(t.to_string())
+            .or_insert_with(|| Position::new(t, class(t)))
+    }
+    let from = tx.from_ticker.as_deref().filter(|f| *f != tx.ticker);
+    match (tx.kind, from) {
+        (TxKind::Conversion, Some(from)) => {
+            let old = entry(positions, from, class);
+            if old.quantity.is_zero() {
+                warnings.push(format!(
+                    "{}: ticker change on {} from {from}, which had no shares then",
+                    tx.ticker,
+                    tx.date.format("%d/%m/%Y"),
+                ));
+            }
+            let cost = std::mem::take(&mut old.total_cost);
+            old.quantity = Decimal::ZERO;
+            let new = entry(positions, &tx.ticker, class);
+            new.quantity += tx.quantity;
+            new.total_cost += cost;
+        }
+        _ => apply(entry(positions, &tx.ticker, class), tx, warnings),
+    }
+}
+
+/// The transactions that shape `ticker`'s position, in replay order: its own, those of the
+/// tickers it came from through ticker changes, and the changes that moved it elsewhere.
+fn related<'a>(ticker: &str, txs: &'a [Transaction]) -> Vec<&'a Transaction> {
+    let mut set: HashSet<&str> = HashSet::from([ticker]);
+    loop {
+        let before = set.len();
+        for t in txs {
+            if t.kind == TxKind::Conversion
+                && set.contains(t.ticker.as_str())
+                && let Some(from) = t.from_ticker.as_deref()
+            {
+                set.insert(from);
+            }
+        }
+        if set.len() == before {
+            break;
+        }
+    }
+    let mut mine: Vec<&Transaction> = txs
+        .iter()
+        .filter(|t| {
+            set.contains(t.ticker.as_str())
+                || t.from_ticker.as_deref().is_some_and(|f| set.contains(f))
+        })
+        .collect();
+    mine.sort_by_key(|t| (t.date, same_day_rank(t.kind), t.id));
+    mine
 }
 
 pub fn compute(
@@ -184,10 +264,7 @@ pub fn compute(
     let mut warnings = Vec::new();
 
     for tx in sorted {
-        let pos = positions
-            .entry(tx.ticker.clone())
-            .or_insert_with(|| Position::new(&tx.ticker, class(&tx.ticker)));
-        apply(pos, tx, &mut warnings);
+        replay(&mut positions, tx, &mut warnings, &class);
     }
 
     for d in dividends {
@@ -214,57 +291,98 @@ pub fn compute(
 #[derive(Debug, Clone, PartialEq)]
 pub struct Point {
     pub date: NaiveDate,
+    /// Shares held at the end of the day.
+    pub quantity: Decimal,
     /// Cost basis of the shares held at the end of the day.
     pub invested: Decimal,
     /// Shares held × that day's close.
     pub value: Decimal,
 }
 
-/// Invested vs. market value of one ticker, from its first transaction through the last close.
-///
-/// Values use each day's close, carried forward over days without one; before the first known
-/// close, the last trade price stands in. `txs` may hold other tickers; they are ignored.
+/// Replays the related transactions of `ticker`, calling `at_close` with its position after the
+/// last transaction of each day that has any.
+fn replay_days(ticker: &str, txs: &[Transaction], mut at_close: impl FnMut(NaiveDate, &Position)) {
+    let mine = related(ticker, txs);
+    let mut positions = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let class = |t: &str| AssetClass::guess(t);
+    for (i, tx) in mine.iter().enumerate() {
+        replay(&mut positions, tx, &mut warnings, &class);
+        if mine.get(i + 1).is_some_and(|next| next.date == tx.date) {
+            continue;
+        }
+        if let Some(p) = positions.get(ticker) {
+            at_close(tx.date, p);
+        }
+    }
+}
+
+/// The latest stretch in which the ticker was held at the end of the day: the first such day,
+/// and the day it was sold out (`None` while still held). Round trips closed within one day
+/// don't count; a ticker change counts as the old ticker selling out and the new one opening.
+pub fn holding_period(ticker: &str, txs: &[Transaction]) -> Option<(NaiveDate, Option<NaiveDate>)> {
+    let mut period = None;
+    replay_days(ticker, txs, |date, pos| {
+        period = match (pos.quantity > Decimal::ZERO, period) {
+            (true, None | Some((_, Some(_)))) => Some((date, None)),
+            (false, Some((start, None))) => Some((start, Some(date))),
+            (_, p) => p,
+        };
+    });
+    period
+}
+
+/// Invested vs. market value of one ticker over its latest holding period: through the last
+/// close while held, or through the day it was sold out.
 pub fn timeline(
     ticker: &str,
     txs: &[Transaction],
     closes: &BTreeMap<NaiveDate, Decimal>,
 ) -> Vec<Point> {
-    let mut mine: Vec<&Transaction> = txs.iter().filter(|t| t.ticker == ticker).collect();
-    mine.sort_by_key(|t| (t.date, same_day_rank(t.kind), t.id));
-    let Some(first) = mine.first().map(|t| t.date) else {
+    let Some((start, end)) = holding_period(ticker, txs) else {
         return Vec::new();
     };
+    let end = end.unwrap_or(NaiveDate::MAX);
 
-    let mut dates: Vec<NaiveDate> = closes.range(first..).map(|(d, _)| *d).collect();
-    dates.extend(mine.iter().map(|t| t.date));
+    // End-of-day state on each day something happened.
+    let mut states: BTreeMap<NaiveDate, (Decimal, Decimal)> = BTreeMap::new();
+    replay_days(ticker, txs, |date, pos| {
+        states.insert(date, (pos.quantity, pos.total_cost));
+    });
+    let mut trade_prices: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
+    for t in txs.iter().filter(|t| t.ticker == ticker) {
+        if matches!(t.kind, TxKind::Buy | TxKind::Sell) && !t.price.is_zero() {
+            trade_prices.insert(t.date, t.price);
+        }
+    }
+
+    let mut dates: Vec<NaiveDate> = closes.range(start..=end).map(|(d, _)| *d).collect();
+    dates.extend(states.range(start..=end).map(|(d, _)| *d));
     dates.sort();
     dates.dedup();
 
-    let mut pos = Position::new(ticker, AssetClass::guess(ticker));
-    let mut warnings = Vec::new();
-    let mut pending = mine.into_iter().peekable();
-    let mut last_trade_price = None;
-    let mut out = Vec::with_capacity(dates.len());
-    for date in dates {
-        while let Some(tx) = pending.next_if(|t| t.date <= date) {
-            if matches!(tx.kind, TxKind::Buy | TxKind::Sell) {
-                last_trade_price = Some(tx.price);
+    dates
+        .into_iter()
+        .map(|date| {
+            let (quantity, invested) = states
+                .range(..=date)
+                .next_back()
+                .map(|(_, s)| *s)
+                .unwrap_or_default();
+            let price = closes
+                .range(..=date)
+                .next_back()
+                .or_else(|| trade_prices.range(..=date).next_back())
+                .map(|(_, p)| *p)
+                .unwrap_or_default();
+            Point {
+                date,
+                quantity,
+                invested,
+                value: quantity * price,
             }
-            apply(&mut pos, tx, &mut warnings);
-        }
-        let price = closes
-            .range(..=date)
-            .next_back()
-            .map(|(_, p)| *p)
-            .or(last_trade_price)
-            .unwrap_or_default();
-        out.push(Point {
-            date,
-            invested: pos.total_cost,
-            value: pos.quantity * price,
-        });
-    }
-    out
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -292,6 +410,7 @@ mod tests {
             broker: String::new(),
             note: String::new(),
             import_hash: None,
+            from_ticker: None,
         }
     }
 
@@ -439,5 +558,108 @@ mod tests {
             ]
         );
         assert!(timeline("VALE3", &txs, &closes).is_empty());
+    }
+
+    fn conversion(id: i64, day: u32, to: &str, from: &str, qty: Decimal) -> Transaction {
+        Transaction {
+            ticker: to.into(),
+            from_ticker: Some(from.into()),
+            ..tx(id, day, TxKind::Conversion, qty, dec!(0), dec!(0))
+        }
+    }
+
+    fn on(t: Transaction, ticker: &str) -> Transaction {
+        Transaction {
+            ticker: ticker.into(),
+            ..t
+        }
+    }
+
+    #[test]
+    fn ticker_change_carries_shares_and_cost() {
+        let txs = [
+            on(tx(1, 2, TxKind::Buy, dec!(120), dec!(6), dec!(0)), "WIZS3"),
+            conversion(2, 10, "WIZC3", "WIZS3", dec!(120)),
+            on(tx(3, 12, TxKind::Buy, dec!(80), dec!(5), dec!(0)), "WIZC3"),
+            // A merger at a ratio, then the fraction sold at auction.
+            on(tx(4, 3, TxKind::Buy, dec!(4), dec!(30), dec!(0)), "SULA11"),
+            conversion(5, 20, "RDOR3", "SULA11", dec!(3.06)),
+            on(
+                tx(6, 21, TxKind::Sell, dec!(0.06), dec!(40), dec!(0)),
+                "RDOR3",
+            ),
+        ];
+        let r = compute(&[], &txs, &[], &HashMap::new());
+        let pos = |t: &str| r.positions.iter().find(|p| p.ticker == t).unwrap();
+        assert_eq!(
+            (pos("WIZS3").quantity, pos("WIZS3").total_cost),
+            (dec!(0), dec!(0))
+        );
+        assert_eq!(
+            pos("WIZS3").realized,
+            dec!(0),
+            "a ticker change realizes nothing"
+        );
+        assert_eq!(
+            (pos("WIZC3").quantity, pos("WIZC3").total_cost),
+            (dec!(200), dec!(1120))
+        );
+        assert_eq!(pos("RDOR3").quantity, dec!(3));
+        assert_eq!(pos("RDOR3").total_cost.round_dp(2), dec!(117.65));
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+
+        // Charts follow the shares through the change.
+        assert_eq!(holding_period("WIZS3", &txs).unwrap().1.unwrap().day(), 10);
+        let closes: BTreeMap<_, _> = (2..=25)
+            .map(|d| (NaiveDate::from_ymd_opt(2026, 1, d).unwrap(), dec!(6)))
+            .collect();
+        let t = timeline("WIZC3", &txs, &closes);
+        assert_eq!(t[0].date.day(), 10);
+        assert_eq!((t[0].quantity, t[0].invested), (dec!(120), dec!(720)));
+        assert_eq!(t.last().unwrap().invested, dec!(1120));
+    }
+
+    #[test]
+    fn warns_about_missing_prices_and_empty_ticker_changes() {
+        let txs = [
+            tx(1, 2, TxKind::Buy, dec!(6), dec!(0), dec!(0)),
+            conversion(2, 3, "XPTO11", "NADA11", dec!(5)),
+        ];
+        let r = compute(&[], &txs, &[], &HashMap::new());
+        assert!(r.warnings[0].starts_with("PETR4: buy of 6 on 02/01/2026 has no price"));
+        assert!(r.warnings[1].contains("from NADA11, which had no shares"));
+    }
+
+    #[test]
+    fn timeline_covers_the_latest_holding_period() {
+        let d = |day| NaiveDate::from_ymd_opt(2026, 1, day).unwrap();
+        let closes: BTreeMap<_, _> = (2..=20).map(|day| (d(day), dec!(10))).collect();
+        let span = |txs: &[Transaction]| {
+            let t = timeline("PETR4", txs, &closes);
+            (
+                t.first().map(|p| p.date.day()),
+                t.last().map(|p| p.date.day()),
+            )
+        };
+
+        // Sold out on the 8th: the chart stops there instead of running on to the 20th.
+        let closed = [
+            tx(1, 5, TxKind::Buy, dec!(10), dec!(10), dec!(0)),
+            tx(2, 8, TxKind::Sell, dec!(10), dec!(11), dec!(0)),
+        ];
+        assert_eq!(span(&closed), (Some(5), Some(8)));
+        assert_eq!(holding_period("PETR4", &closed), Some((d(5), Some(d(8)))));
+
+        // Bought back on the 12th: only the current stretch is shown.
+        let mut reopened = closed.to_vec();
+        reopened.push(tx(3, 12, TxKind::Buy, dec!(5), dec!(10), dec!(0)));
+        assert_eq!(span(&reopened), (Some(12), Some(20)));
+        assert_eq!(timeline("PETR4", &reopened, &closes)[0].invested, dec!(50));
+
+        // A day trade on the 15th never leaves shares at the close, so it opens no period.
+        let mut day_trade = closed.to_vec();
+        day_trade.push(tx(4, 15, TxKind::Buy, dec!(5), dec!(10), dec!(0)));
+        day_trade.push(tx(5, 15, TxKind::Sell, dec!(5), dec!(10), dec!(0)));
+        assert_eq!(span(&day_trade), (Some(5), Some(8)));
     }
 }

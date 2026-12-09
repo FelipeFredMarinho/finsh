@@ -11,6 +11,9 @@ use rusqlite::Connection;
 const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("price_history.sql"),
+    include_str!("asset_class_source.sql"),
+    include_str!("conversion.sql"),
+    include_str!("receipt_dividends.sql"),
 ];
 
 pub const SERIES_CDI: i64 = 12;

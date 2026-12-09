@@ -133,6 +133,7 @@ impl Harness {
                 broker: String::new(),
                 note: String::new(),
                 import_hash: None,
+                from_ticker: None,
             };
             self.app.db.save_transaction(&t, class).unwrap();
             // Daily closes drifting linearly from the buy price to the quote, through yesterday,
@@ -275,8 +276,59 @@ fn dashboard_largest_positions_by_class() {
     let stock = s.find("■ Stock").unwrap();
     assert!(fii < hglg && hglg < stock, "HGLG11 listed under FII");
     assert!(s.contains("CDB X"), "fixed income has its own group");
+    let line = |name: &str| s.lines().find(|l| l.contains(name)).unwrap().to_string();
+    let qty_after = |l: &str, name: &str, qty: &str| {
+        let rest = &l[l.find(name).unwrap() + name.len()..];
+        rest.split_whitespace().next() == Some(qty)
+    };
+    assert!(
+        qty_after(&line("  HGLG11"), "HGLG11", "90"),
+        "quantity right after the name"
+    );
+    assert!(qty_after(&line("  MXRF11"), "MXRF11", "1.200"));
+    assert!(
+        line("  HGLG11").contains("90    R$ 160,00    R$ 158,20"),
+        "average price between quantity and price"
+    );
+    assert!(
+        qty_after(&line("■ FII"), "FII", "R$"),
+        "group totals have no quantity"
+    );
     h.key(KeyCode::Char('c'));
     assert!(!h.screen().contains("by class ·"));
+}
+
+#[test]
+fn narrow_terminals_drop_columns_instead_of_cutting_dates() {
+    let mut h = Harness::new();
+    h.seed();
+    h.term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+
+    let s = h.key(KeyCode::Char('3')).screen();
+    assert!(s.contains("01/02/2025"), "full date, not 01/02/20");
+    assert!(
+        s.contains("Total") && !s.contains("Note"),
+        "the note column goes first"
+    );
+
+    let s = h.key(KeyCode::Char('1')).screen();
+    let top = &s[s.find("Largest positions").unwrap()..];
+    let header = top.lines().nth(1).unwrap();
+    for c in ["Name", "Qty", "Avg price", "Price", "Value", "P&L %"] {
+        assert!(
+            header.contains(c),
+            "{c} still shown at 100 columns: {header}"
+        );
+    }
+    assert!(!header.contains("Day"), "the day change goes first");
+
+    let s = h.key(KeyCode::Char('2')).screen();
+    for c in ["Ticker", "Qty", "Value", "P&L"] {
+        assert!(s.contains(c));
+    }
+    // The other tables render without squeezing either.
+    h.key(KeyCode::Char('4')).screen();
+    h.key(KeyCode::Char('5')).screen();
 }
 
 #[test]
@@ -346,6 +398,289 @@ fn position_chart_panel() {
     );
     h.key(KeyCode::Char('c'));
     assert!(!h.screen().contains("invested vs. value"));
+}
+
+/// A transaction for a seeded ticker, saved straight to the database.
+fn save_tx(h: &mut Harness, ticker: &str, day: &str, kind: TxKind, qty: &str, price: &str) {
+    let t = Transaction {
+        id: 0,
+        ticker: ticker.into(),
+        date: NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap(),
+        kind,
+        quantity: qty.parse().unwrap(),
+        price: price.parse().unwrap(),
+        fees: Decimal::ZERO,
+        broker: String::new(),
+        note: String::new(),
+        import_hash: None,
+        from_ticker: None,
+    };
+    let class = h.app.data.asset(ticker).unwrap().class;
+    h.app.db.save_transaction(&t, class).unwrap();
+}
+
+#[test]
+fn position_detail_transaction_navigation() {
+    let mut h = Harness::new();
+    h.seed();
+    for day in ["2025-03-01", "2025-04-01", "2025-05-01"] {
+        save_tx(&mut h, "HGLG11", day, TxKind::Buy, "10", "160");
+    }
+    h.app.reload().unwrap();
+    h.key(KeyCode::Char('2')).key(KeyCode::Enter);
+    assert_eq!(h.app.detail.as_deref(), Some("HGLG11"));
+    assert_eq!(
+        h.app.detail_txs.selected(),
+        None,
+        "nothing selected at first"
+    );
+    assert!(h.screen().contains("Transactions · 4 "));
+
+    h.key(KeyCode::Char('j'));
+    assert_eq!(
+        h.app.detail_txs.selected(),
+        Some(0),
+        "first j lands on the newest"
+    );
+    h.key(KeyCode::Char('j')).key(KeyCode::Char('j'));
+    let s = h.screen();
+    assert!(s.contains("Transactions · 3 of 4"));
+    assert!(s.contains("▶ 01/03/2025"));
+    assert_eq!(
+        h.app.detail.as_deref(),
+        Some("HGLG11"),
+        "j/k don't change position"
+    );
+
+    h.key(KeyCode::Char('k'));
+    assert_eq!(h.app.detail_txs.selected(), Some(1));
+    h.key(KeyCode::Enter);
+    assert!(
+        matches!(h.app.modal, Some(Modal::Form(_))),
+        "Enter edits the selected transaction"
+    );
+    h.key(KeyCode::Esc);
+    assert!(h.app.modal.is_none());
+
+    h.key(KeyCode::Char('d'));
+    assert!(matches!(h.app.modal, Some(Modal::Confirm { .. })));
+    h.key(KeyCode::Char('y'));
+    assert_eq!(h.app.detail_tx_list().len(), 3, "deleted");
+    assert_eq!(h.app.detail_txs.selected(), Some(1));
+
+    h.key(KeyCode::Esc);
+    assert_eq!(
+        h.app.detail_txs.selected(),
+        None,
+        "first Esc clears the selection"
+    );
+    assert!(h.app.detail.is_some());
+    h.key(KeyCode::Char('j')).key(KeyCode::Right);
+    assert_eq!(h.app.detail.as_deref(), Some("MXRF11"));
+    assert_eq!(
+        h.app.detail_txs.selected(),
+        None,
+        "selection resets per position"
+    );
+    h.key(KeyCode::Esc);
+    assert!(h.app.detail.is_none());
+}
+
+#[test]
+fn closed_position_chart_ends_at_the_sale() {
+    let mut h = Harness::new();
+    h.seed();
+    save_tx(&mut h, "BOVA11", "2025-08-01", TxKind::Sell, "80", "130");
+    h.app.reload().unwrap();
+    h.app.open_detail(Some("BOVA11".into()));
+    h.app.tab = Tab::Positions;
+    h.app.ensure_history();
+    assert!(
+        h.app.history_pending.is_empty(),
+        "cached closes cover the held period"
+    );
+
+    let t = h.app.position_timeline("BOVA11");
+    assert_eq!(t.first().unwrap().date.to_string(), "2025-04-15");
+    assert_eq!(t.last().unwrap().date.to_string(), "2025-08-01");
+    let s = h.screen();
+    assert!(s.contains("held 15/04/2025 – 01/08/2025 · sold out"));
+    assert!(
+        s.contains("Invested R$ 10.000,00"),
+        "legend shows the last day held"
+    );
+}
+
+#[test]
+fn dividends_period_cards() {
+    let mut h = Harness::new();
+    h.seed();
+    let today = Local::now().date_naive();
+    for (ticker, date, gross) in [
+        ("ITSA4", today, "12.5"),
+        ("ITSA4", today - Days::new(800), "100"),
+        ("HGLG11", today, "37.5"),
+    ] {
+        h.app
+            .db
+            .save_dividend(&Dividend {
+                id: 0,
+                ticker: ticker.into(),
+                pay_date: date,
+                kind: DividendKind::Dividend,
+                gross: gross.parse().unwrap(),
+                tax: Decimal::ZERO,
+                import_hash: None,
+            })
+            .unwrap();
+    }
+    h.app.reload().unwrap();
+    h.key(KeyCode::Char('4'));
+    let s = h.screen();
+    assert!(s.contains("This month"));
+    assert!(s.contains(&format!("YTD {}", today.year())));
+    assert!(s.contains("Last 12 months"));
+    assert!(s.contains("Since start"));
+    assert!(s.contains("R$ 150,00"), "since start total");
+    assert!(s.contains("avg R$ 4,17/month"));
+    assert!(s.contains("Dividends · 3 payments"));
+
+    // Monthly chart for this year, split by class.
+    let year = today.year();
+    assert!(s.contains(&format!("Dividends in {year} · R$ 50,00")));
+    assert!(s.contains("■ Stock R$ 12,50 (25%)"));
+    assert!(s.contains("■ FII R$ 37,50 (75%)"));
+    assert!(s.contains(&today.format("%b").to_string()));
+    assert!(s.contains("█"), "a bar is drawn");
+    assert!(s.contains(" Stock  Dividend"), "class column in the table");
+
+    h.key(KeyCode::Left);
+    assert_eq!(h.app.div_year, year - 1);
+    assert!(
+        h.screen()
+            .contains(&format!("No dividends in {}.", year - 1))
+    );
+    for _ in 0..5 {
+        h.key(KeyCode::Left);
+    }
+    let first = (today - Days::new(800)).year();
+    assert_eq!(
+        h.app.div_year, first,
+        "stops at the first year with dividends"
+    );
+    for _ in 0..5 {
+        h.key(KeyCode::Right);
+    }
+    assert_eq!(h.app.div_year, year, "stops at the current year");
+}
+
+#[test]
+fn quote_refresh_corrects_guessed_classes() {
+    let (market, updates, requests) = Market::fake();
+    let mut app = App::new(Db::in_memory().unwrap(), PathBuf::from(":memory:"), market).unwrap();
+    for (ticker, kind, qty) in [
+        ("TAEE11", TxKind::Buy, "10"),
+        ("KNRI11", TxKind::Buy, "4"),
+        ("SANB11", TxKind::Buy, "5"),
+        ("SANB11", TxKind::Sell, "5"),
+    ] {
+        let t = Transaction {
+            id: 0,
+            ticker: ticker.into(),
+            date: NaiveDate::from_ymd_opt(2021, 3, 1).unwrap(),
+            kind,
+            quantity: qty.parse().unwrap(),
+            price: "30".parse().unwrap(),
+            fees: Decimal::ZERO,
+            broker: String::new(),
+            note: String::new(),
+            import_hash: None,
+            from_ticker: None,
+        };
+        app.db
+            .save_transaction(&t, AssetClass::guess(ticker))
+            .unwrap();
+    }
+    app.reload().unwrap();
+    let mut h = Harness {
+        app,
+        term: Terminal::new(TestBackend::new(160, 40)).unwrap(),
+    };
+    h.app.refresh_market();
+    let sent: Vec<Request> = requests.try_iter().collect();
+    assert!(
+        sent.iter()
+            .any(|r| matches!(r, Request::Classify(t) if t == &["SANB11"])),
+        "closed positions with a guessed class are checked without a quote"
+    );
+
+    for (ticker, class) in [
+        ("TAEE11", AssetClass::Stock),
+        ("KNRI11", AssetClass::Fii),
+        ("SANB11", AssetClass::Stock),
+    ] {
+        updates
+            .send(Update::Classified {
+                ticker: ticker.into(),
+                class,
+            })
+            .unwrap();
+    }
+    updates
+        .send(Update::QuotesDone { ok: 2, failed: 0 })
+        .unwrap();
+    h.app.tick();
+    let class = |h: &Harness, t: &str| h.app.data.asset(t).unwrap().class;
+    assert_eq!(class(&h, "TAEE11"), AssetClass::Stock);
+    assert_eq!(class(&h, "KNRI11"), AssetClass::Fii);
+    assert_eq!(class(&h, "SANB11"), AssetClass::Stock);
+    let s = h.key(KeyCode::Char('2')).screen();
+    assert!(s.contains("Class updated from the B3 listing: TAEE11 → Stock, SANB11 → Stock"));
+    assert!(s.contains("TAEE11") && s.contains("Stock"));
+
+    h.app.last_refresh = None;
+    h.app.tick();
+    assert!(
+        !requests
+            .try_iter()
+            .any(|r| matches!(r, Request::Classify(_))),
+        "detected classes are not checked again"
+    );
+}
+
+#[test]
+fn l_and_h_act_as_enter_and_esc() {
+    let mut h = Harness::new();
+    h.seed();
+    h.key(KeyCode::Char('2')).key(KeyCode::Char('l'));
+    assert_eq!(
+        h.app.detail.as_deref(),
+        Some("HGLG11"),
+        "l opens the details"
+    );
+    h.key(KeyCode::Char('l'));
+    assert_eq!(
+        h.app.detail.as_deref(),
+        Some("MXRF11"),
+        "in details l still steps to the next position"
+    );
+    h.key(KeyCode::Esc);
+
+    h.key(KeyCode::Char('3'))
+        .key(KeyCode::Char('/'))
+        .typ("hglg")
+        .key(KeyCode::Enter);
+    assert_eq!(
+        h.app.txs.filter, "HGLG",
+        "h/l are plain letters while typing a filter"
+    );
+    h.key(KeyCode::Char('h'));
+    assert_eq!(h.app.txs.filter, "", "h clears the filter like Esc");
+    h.key(KeyCode::Char('l'));
+    assert!(
+        matches!(h.app.modal, Some(Modal::Form(_))),
+        "l edits like Enter"
+    );
 }
 
 #[test]
