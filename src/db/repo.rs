@@ -470,9 +470,80 @@ impl Db {
         Ok(())
     }
 
+    // ---- announced proventos ------------------------------------------------------------
+
+    pub fn announced_proventos(&self) -> Result<Vec<AnnouncedProvento>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ticker, kind, record_date, pay_date, rate, related_to
+             FROM announced_proventos ORDER BY record_date, ticker",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let pay: Option<String> = r.get(3)?;
+            Ok(AnnouncedProvento {
+                ticker: r.get(0)?,
+                kind: enum_col(r, 1, DividendKind::parse)?,
+                record_date: date(r, 2)?,
+                pay_date: pay.and_then(|s| NaiveDate::parse_from_str(&s, DATE_FMT).ok()),
+                rate: dec(r, 4)?,
+                related_to: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Replaces a ticker's declared proventos with a fresh list from B3 and records the check.
+    pub fn save_announced_proventos(
+        &mut self,
+        ticker: &str,
+        events: &[AnnouncedProvento],
+        checked_at: NaiveDateTime,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM announced_proventos WHERE ticker = ?1",
+            [ticker],
+        )?;
+        for e in events {
+            tx.execute(
+                "INSERT INTO announced_proventos
+                 (ticker, kind, record_date, pay_date, rate, related_to)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    ticker,
+                    e.kind.as_str(),
+                    ds(e.record_date),
+                    e.pay_date.map(ds),
+                    e.rate.to_string(),
+                    e.related_to
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO provento_checks (ticker, checked_at) VALUES (?1, ?2)",
+            params![ticker, checked_at.format(DATETIME_FMT).to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// When each ticker's declared proventos were last fetched.
+    pub fn provento_checks(&self) -> Result<HashMap<String, NaiveDateTime>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ticker, checked_at FROM provento_checks")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (ticker, at) = row?;
+            if let Ok(at) = NaiveDateTime::parse_from_str(&at, DATETIME_FMT) {
+                out.insert(ticker, at);
+            }
+        }
+        Ok(out)
+    }
+
     // ---- import -------------------------------------------------------------------------
 
-    /// Every import hash already stored, in either transactions or dividends.
     /// Prices an earlier fraction sale (imported without a price) from its auction payment.
     /// Returns whether a matching sale was found.
     pub fn price_fraction_sale(
@@ -509,6 +580,7 @@ impl Db {
         Ok(true)
     }
 
+    /// Every import hash already stored, in either transactions or dividends.
     pub fn existing_hashes(&self) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT import_hash FROM transactions WHERE import_hash IS NOT NULL
@@ -705,6 +777,31 @@ mod tests {
                 h("IRIM11", "mov|2023-07-14|RENDIMENTO|IRIM11|6.60|XP|1"),
             ],
             "hashes follow the ticker without colliding"
+        );
+    }
+
+    #[test]
+    fn announced_proventos_are_replaced_per_ticker() {
+        let mut db = Db::in_memory().unwrap();
+        let e = |ticker: &str, rate| AnnouncedProvento {
+            ticker: ticker.into(),
+            kind: DividendKind::Jcp,
+            record_date: d(2026, 11, 30),
+            pay_date: None,
+            rate,
+            related_to: "4º Trimestre/2026".into(),
+        };
+        let at = d(2026, 12, 10).and_hms_opt(9, 0, 0).unwrap();
+        db.save_announced_proventos("ITSA4", &[e("ITSA4", dec!(0.0242425))], at)
+            .unwrap();
+        db.save_announced_proventos("HGLG11", &[e("HGLG11", dec!(1.17))], at)
+            .unwrap();
+        db.save_announced_proventos("ITSA4", &[], at).unwrap();
+        assert_eq!(db.announced_proventos().unwrap(), [e("HGLG11", dec!(1.17))]);
+        assert_eq!(
+            db.provento_checks().unwrap()["ITSA4"],
+            at,
+            "checked even with nothing declared"
         );
     }
 

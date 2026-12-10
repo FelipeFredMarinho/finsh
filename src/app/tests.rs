@@ -684,6 +684,215 @@ fn l_and_h_act_as_enter_and_esc() {
 }
 
 #[test]
+fn upcoming_proventos_on_dividends_and_dashboard() {
+    let mut h = Harness::new();
+    h.seed();
+    let today = Local::now().date_naive();
+    let ann = |ticker: &str, kind, record: NaiveDate, pay: Option<NaiveDate>, rate: &str| {
+        AnnouncedProvento {
+            ticker: ticker.into(),
+            kind,
+            record_date: record,
+            pay_date: pay,
+            rate: rate.parse().unwrap(),
+            related_to: "4º Trimestre".into(),
+        }
+    };
+    let now = Local::now().naive_local();
+    let soon = today + Days::new(20);
+    h.app
+        .db
+        .save_announced_proventos(
+            "ITSA4",
+            &[ann(
+                "ITSA4",
+                DividendKind::Jcp,
+                today - Days::new(10),
+                Some(soon),
+                "0.0242425",
+            )],
+            now,
+        )
+        .unwrap();
+    h.app
+        .db
+        .save_announced_proventos(
+            "HGLG11",
+            &[ann(
+                "HGLG11",
+                DividendKind::Rendimento,
+                today + Days::new(5),
+                None,
+                "1.17",
+            )],
+            now,
+        )
+        .unwrap();
+    // Already received: not upcoming.
+    h.app
+        .db
+        .save_announced_proventos(
+            "PETR4",
+            &[ann(
+                "PETR4",
+                DividendKind::Dividend,
+                today - Days::new(30),
+                Some(today),
+                "1",
+            )],
+            now,
+        )
+        .unwrap();
+    h.app
+        .db
+        .save_dividend(&Dividend {
+            id: 0,
+            ticker: "PETR4".into(),
+            pay_date: today,
+            kind: DividendKind::Dividend,
+            gross: "300".parse().unwrap(),
+            tax: Decimal::ZERO,
+            import_hash: None,
+        })
+        .unwrap();
+    h.app.reload().unwrap();
+
+    let s = h.key(KeyCode::Char('4')).screen();
+    // 1.000 ITSA4 × R$ 0,0242425 = R$ 24,24, less 15% IR on JCP.
+    assert!(s.contains("Upcoming · R$ 20,60 to receive"), "{s}");
+    assert!(s.contains("R$ 0,0242425"));
+    assert!(s.contains("net of 15% IR"));
+    assert!(s.contains("to be set"), "HGLG11 has no payment date yet");
+    assert!(s.contains("R$ 105,30"), "90 HGLG11 × R$ 1,17 if still held");
+    assert!(s.contains("if held at the end of"));
+    assert!(
+        !s.contains("PETR4    Dividend"),
+        "received proventos aren't upcoming"
+    );
+    let card = &s[s.find("To receive").unwrap()..];
+    assert!(
+        card.contains("R$ 20,60") && card.contains(&format!("next ITSA4 {}", soon.format("%d/%m")))
+    );
+
+    // u moves the keys into the upcoming list.
+    h.key(KeyCode::Char('u'));
+    assert!(h.app.upcoming_focus);
+    assert_eq!(h.app.upcoming.selected(), Some(0));
+    h.key(KeyCode::Char('j'));
+    let s = h.screen();
+    assert!(s.contains("2 of 2 · u / Esc back to payments"), "{s}");
+    assert!(
+        s.contains("▶ to be set"),
+        "HGLG11, with no payment date, is last"
+    );
+    assert_eq!(
+        h.app.divs.selected(),
+        Some(0),
+        "payments selection untouched"
+    );
+    h.key(KeyCode::Char('h'));
+    assert!(!h.app.upcoming_focus, "h / Esc go back to the payments");
+
+    h.key(KeyCode::Char('/')).typ("hglg").key(KeyCode::Enter);
+    assert!(
+        h.screen()
+            .contains("Upcoming · R$ 0,00 to receive · filter: HGLG")
+    );
+    h.key(KeyCode::Esc);
+
+    assert!(
+        h.key(KeyCode::Char('1'))
+            .screen()
+            .contains("R$ 20,60 to receive")
+    );
+}
+
+#[test]
+fn proventos_are_fetched_for_open_positions_twice_a_day() {
+    let (market, updates, requests) = Market::fake();
+    let mut app = App::new(Db::in_memory().unwrap(), PathBuf::from(":memory:"), market).unwrap();
+    for (ticker, class) in [
+        ("ITSA4", AssetClass::Stock),
+        ("HGLG11", AssetClass::Fii),
+        ("AAPL34", AssetClass::Bdr),
+    ] {
+        let t = Transaction {
+            id: 0,
+            ticker: ticker.into(),
+            date: NaiveDate::from_ymd_opt(2025, 3, 1).unwrap(),
+            kind: TxKind::Buy,
+            quantity: "10".parse().unwrap(),
+            price: "10".parse().unwrap(),
+            fees: Decimal::ZERO,
+            broker: String::new(),
+            note: String::new(),
+            import_hash: None,
+            from_ticker: None,
+        };
+        app.db.save_transaction(&t, class).unwrap();
+    }
+    app.reload().unwrap();
+    app.refresh_market();
+    let asked: Vec<Vec<(String, bool)>> = requests
+        .try_iter()
+        .filter_map(|r| match r {
+            Request::Proventos(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        asked,
+        [vec![
+            ("HGLG11".to_string(), true),
+            ("ITSA4".to_string(), false)
+        ]],
+        "funds and companies, no BDRs"
+    );
+
+    let today = Local::now().date_naive();
+    let event = AnnouncedProvento {
+        ticker: "ITSA4".into(),
+        kind: DividendKind::Dividend,
+        record_date: today - Days::new(1),
+        pay_date: Some(today + Days::new(9)),
+        rate: "0.5".parse().unwrap(),
+        related_to: String::new(),
+    };
+    for u in [
+        Update::Proventos {
+            ticker: "ITSA4".into(),
+            events: vec![event.clone()],
+        },
+        Update::ProventosFailed {
+            ticker: "HGLG11".into(),
+            error: "timeout".into(),
+        },
+        Update::ProventosDone,
+    ] {
+        updates.send(u).unwrap();
+    }
+    app.tick();
+    assert_eq!(
+        app.db.announced_proventos().unwrap(),
+        [event],
+        "cached for offline use"
+    );
+    assert_eq!(app.data.upcoming.len(), 1);
+    assert_eq!(app.data.upcoming[0].net, "5.00".parse().unwrap());
+    assert!(app.status().unwrap().text.contains("HGLG11: timeout"));
+
+    // Checked a moment ago, and the failure isn't retried right away.
+    app.last_refresh = None;
+    app.tick();
+    assert!(
+        !requests
+            .try_iter()
+            .any(|r| matches!(r, Request::Proventos(_))),
+        "nothing to ask again"
+    );
+}
+
+#[test]
 fn fixed_income_form_and_valuation() {
     let mut h = Harness::new();
     h.key(KeyCode::Char('5')).key(KeyCode::Char('a'));

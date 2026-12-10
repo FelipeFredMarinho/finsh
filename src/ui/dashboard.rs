@@ -96,7 +96,20 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) {
         "Dividends · 12 months",
         fmt_money(t.dividends_12m),
         theme::positive(),
-        Some("net of tax".into()),
+        Some({
+            let due: Decimal = app
+                .data
+                .upcoming
+                .iter()
+                .filter(|u| u.status != crate::domain::portfolio::UpcomingStatus::IfHeld)
+                .map(|u| u.net)
+                .sum();
+            if due.is_zero() {
+                "net of tax".into()
+            } else {
+                format!("{} to receive", fmt_money(due))
+            }
+        }),
     );
 
     draw_allocation(f, alloc, app, &t);

@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
 
-use super::model::{Asset, AssetClass, Dividend, Quote, Transaction, TxKind};
+use super::model::{
+    AnnouncedProvento, Asset, AssetClass, Dividend, DividendKind, Quote, Transaction, TxKind,
+};
 
 #[derive(Debug, Clone)]
 pub struct Position {
@@ -315,6 +317,112 @@ fn replay_days(ticker: &str, txs: &[Transaction], mut at_close: impl FnMut(Naive
             at_close(tx.date, p);
         }
     }
+}
+
+/// Where a declared provento stands for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpcomingStatus {
+    /// Shares were held at the end of the record date; the payment is ahead.
+    Entitled,
+    /// The record date is still ahead: the amount assumes today's shares are kept.
+    IfHeld,
+    /// The payment date passed but no matching payment has been imported yet.
+    NotImported,
+}
+
+/// A declared provento and what it pays on the user's shares.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Upcoming {
+    pub provento: AnnouncedProvento,
+    pub shares: Decimal,
+    pub gross: Decimal,
+    pub net: Decimal,
+    pub status: UpcomingStatus,
+}
+
+/// What reaches the account: JCP has 15% income tax withheld; dividends and FII rendimentos
+/// are exempt for individuals.
+pub fn net_of_tax(kind: DividendKind, gross: Decimal) -> Decimal {
+    match kind {
+        DividendKind::Jcp => (gross * Decimal::new(85, 2)).round_dp(2),
+        _ => gross,
+    }
+}
+
+/// How long after its payment date a provento that wasn't imported is still listed.
+const NOT_IMPORTED_DAYS: u64 = 31;
+
+/// Declared proventos the user is (or would be) paid and hasn't received yet, by payment date.
+/// A provento counts as received when an imported payment for the ticker falls on its payment
+/// date.
+pub fn upcoming(
+    announced: &[AnnouncedProvento],
+    txs: &[Transaction],
+    received: &[Dividend],
+    today: NaiveDate,
+) -> Vec<Upcoming> {
+    let mut held: HashMap<&str, BTreeMap<NaiveDate, Decimal>> = HashMap::new();
+    let mut out: Vec<Upcoming> = announced
+        .iter()
+        .filter_map(|a| {
+            let paid_before = |days| {
+                a.pay_date
+                    .is_some_and(|p| p < today - chrono::Days::new(days))
+            };
+            if paid_before(NOT_IMPORTED_DAYS) {
+                return None;
+            }
+            let got = received
+                .iter()
+                .any(|d| d.ticker == a.ticker && Some(d.pay_date) == a.pay_date);
+            if got {
+                return None;
+            }
+            let states = held.entry(a.ticker.as_str()).or_insert_with(|| {
+                let mut s = BTreeMap::new();
+                replay_days(&a.ticker, txs, |date, pos| {
+                    s.insert(date, pos.quantity);
+                });
+                s
+            });
+            let on = |date: NaiveDate| {
+                states
+                    .range(..=date)
+                    .next_back()
+                    .map(|(_, q)| *q)
+                    .unwrap_or_default()
+            };
+            let (shares, status) = if a.record_date > today {
+                (on(today), UpcomingStatus::IfHeld)
+            } else if paid_before(0) {
+                (on(a.record_date), UpcomingStatus::NotImported)
+            } else {
+                (on(a.record_date), UpcomingStatus::Entitled)
+            };
+            if shares <= Decimal::ZERO {
+                return None;
+            }
+            let gross = (shares * a.rate).round_dp(2);
+            Some(Upcoming {
+                provento: a.clone(),
+                shares,
+                gross,
+                net: net_of_tax(a.kind, gross),
+                status,
+            })
+        })
+        .collect();
+    out.sort_by(|x, y| {
+        let key = |u: &Upcoming| {
+            (
+                u.provento.pay_date.is_none(),
+                u.provento.pay_date,
+                u.provento.ticker.clone(),
+            )
+        };
+        key(x).cmp(&key(y))
+    });
+    out
 }
 
 /// The latest stretch in which the ticker was held at the end of the day: the first such day,
@@ -661,5 +769,80 @@ mod tests {
         day_trade.push(tx(4, 15, TxKind::Buy, dec!(5), dec!(10), dec!(0)));
         day_trade.push(tx(5, 15, TxKind::Sell, dec!(5), dec!(10), dec!(0)));
         assert_eq!(span(&day_trade), (Some(5), Some(8)));
+    }
+
+    #[test]
+    fn upcoming_proventos_use_the_shares_on_the_record_date() {
+        let d = |day| NaiveDate::from_ymd_opt(2026, 1, day).unwrap();
+        let txs = [
+            tx(1, 2, TxKind::Buy, dec!(100), dec!(30), dec!(0)),
+            tx(2, 10, TxKind::Buy, dec!(50), dec!(30), dec!(0)),
+        ];
+        let ann = |kind, record: u32, pay: Option<u32>, rate| AnnouncedProvento {
+            ticker: "PETR4".into(),
+            kind,
+            record_date: d(record),
+            pay_date: pay.map(d),
+            rate,
+            related_to: String::new(),
+        };
+        let announced = [
+            ann(DividendKind::Jcp, 5, Some(25), dec!(0.10)), // held 100 then
+            ann(DividendKind::Dividend, 20, None, dec!(0.50)), // record date ahead: today's 150
+            ann(DividendKind::Dividend, 3, Some(12), dec!(1)), // paid, not imported
+            ann(DividendKind::Dividend, 4, Some(13), dec!(2)), // paid and imported
+            ann(DividendKind::Dividend, 1, Some(14), dec!(3)), // before the first buy
+        ];
+        let received = [Dividend {
+            id: 1,
+            ticker: "PETR4".into(),
+            pay_date: d(13),
+            kind: DividendKind::Dividend,
+            gross: dec!(200),
+            tax: Decimal::ZERO,
+            import_hash: None,
+        }];
+        let up = upcoming(&announced, &txs, &received, d(15));
+        let got: Vec<_> = up
+            .iter()
+            .map(|u| {
+                (
+                    u.provento.record_date.day(),
+                    u.shares,
+                    u.gross,
+                    u.net,
+                    u.status,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    3,
+                    dec!(100),
+                    dec!(100.00),
+                    dec!(100.00),
+                    UpcomingStatus::NotImported
+                ),
+                (
+                    5,
+                    dec!(100),
+                    dec!(10.00),
+                    dec!(8.50),
+                    UpcomingStatus::Entitled
+                ), // JCP net of 15%
+                (
+                    20,
+                    dec!(150),
+                    dec!(75.00),
+                    dec!(75.00),
+                    UpcomingStatus::IfHeld
+                ), // no pay date: last
+            ]
+        );
+        // A month after its payment date, an unimported provento stops being listed.
+        let later = upcoming(&announced[2..3], &txs, &[], d(12) + chrono::Days::new(40));
+        assert!(later.is_empty());
     }
 }

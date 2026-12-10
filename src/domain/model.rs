@@ -142,6 +142,19 @@ pub struct Transaction {
     pub from_ticker: Option<String>,
 }
 
+/// A provento a company or fund has declared, per share of `ticker`. Whoever holds shares at
+/// the end of `record_date` (data com) is paid on `pay_date`, which may not be set yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnouncedProvento {
+    pub ticker: String,
+    pub kind: DividendKind,
+    pub record_date: NaiveDate,
+    pub pay_date: Option<NaiveDate>,
+    pub rate: Decimal,
+    /// Period it refers to, as B3 writes it ("Novembro/2026", "4º Trimestre/2026").
+    pub related_to: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Dividend {
     pub id: i64,

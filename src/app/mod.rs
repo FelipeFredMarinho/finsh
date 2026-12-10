@@ -25,6 +25,10 @@ use crate::ui::form::{Form, Outcome, Target};
 
 const AUTO_REFRESH: Duration = Duration::from_secs(15 * 60);
 const STATUS_TTL: Duration = Duration::from_secs(10);
+/// How often B3 is asked again for a ticker's declared proventos.
+const PROVENTOS_TTL: chrono::TimeDelta = chrono::TimeDelta::hours(12);
+/// After a failed fetch, how long to wait before asking B3 again in the same session.
+const PROVENTOS_RETRY: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -76,6 +80,12 @@ pub struct Data {
     pub fi_values: Vec<Valuation>,
     /// Daily closes per ticker, fetched on demand for position charts.
     pub history: HashMap<String, BTreeMap<NaiveDate, Decimal>>,
+    /// Proventos declared on B3 for the tickers held, cached.
+    pub announced: Vec<AnnouncedProvento>,
+    /// When each ticker's declared proventos were last fetched.
+    pub provento_checks: HashMap<String, NaiveDateTime>,
+    /// Declared proventos not received yet, with what they pay on the shares held.
+    pub upcoming: Vec<portfolio::Upcoming>,
 }
 
 impl Data {
@@ -237,6 +247,10 @@ pub struct App {
     pub divs: ListView,
     /// Dividends: year shown in the monthly chart.
     pub div_year: i32,
+    /// Dividends: selection in the upcoming proventos list.
+    pub upcoming: ListView,
+    /// Dividends: keys move through the upcoming list instead of the payments.
+    pub upcoming_focus: bool,
     pub fis: ListView,
     pub import: ImportView,
 
@@ -251,6 +265,10 @@ pub struct App {
     history_errors: HashMap<String, String>,
     /// Closed positions whose class was already sent for detection this session.
     classify_requested: HashSet<String>,
+    pub proventos_pending: bool,
+    /// Tickers whose proventos fetch failed this session, so they aren't retried every refresh.
+    proventos_failed: HashMap<String, Instant>,
+    provento_errors: Vec<String>,
     /// "TAEE11 → Stock" notes from class detection, shown once the refresh settles.
     reclassified: Vec<String>,
 }
@@ -329,6 +347,8 @@ impl App {
             txs: ListView::default(),
             divs: ListView::default(),
             div_year: today().year(),
+            upcoming: ListView::default(),
+            upcoming_focus: false,
             fis: ListView::default(),
             import: ImportView::default(),
             quotes_pending: false,
@@ -339,6 +359,9 @@ impl App {
             history_requested: HashMap::new(),
             history_errors: HashMap::new(),
             classify_requested: HashSet::new(),
+            proventos_pending: false,
+            proventos_failed: HashMap::new(),
+            provento_errors: Vec::new(),
             reclassified: Vec::new(),
         };
         app.reload()?;
@@ -355,6 +378,8 @@ impl App {
         self.data.quotes = self.db.quotes()?;
         self.data.rates = self.db.rates()?;
         self.data.history = self.db.price_history()?;
+        self.data.announced = self.db.announced_proventos()?;
+        self.data.provento_checks = self.db.provento_checks()?;
         self.recompute();
         Ok(())
     }
@@ -362,6 +387,7 @@ impl App {
     fn recompute(&mut self) {
         let d = &mut self.data;
         d.report = portfolio::compute(&d.assets, &d.txs, &d.divs, &d.quotes);
+        d.upcoming = portfolio::upcoming(&d.announced, &d.txs, &d.divs, today());
         let today = today();
         d.fi_values = d
             .fis
@@ -378,6 +404,11 @@ impl App {
         self.txs.clamp(nt);
         self.divs.clamp(nd);
         self.fis.clamp(nf);
+        let nu = self.visible_upcoming().len();
+        self.upcoming.clamp(nu);
+        if nu == 0 {
+            self.upcoming_focus = false;
+        }
         if self.detail_txs.selected().is_some() {
             let n = self.detail_tx_list().len();
             self.detail_txs.clamp(n);
@@ -412,6 +443,15 @@ impl App {
             .txs
             .iter()
             .filter(|t| self.txs.matches(&t.ticker))
+            .collect()
+    }
+
+    /// Declared proventos not received yet, matching the Dividends tab filter.
+    pub fn visible_upcoming(&self) -> Vec<&portfolio::Upcoming> {
+        self.data
+            .upcoming
+            .iter()
+            .filter(|u| self.divs.matches(&u.provento.ticker))
             .collect()
     }
 
@@ -458,6 +498,8 @@ impl App {
             self.quote_errors.clear();
             self.market.request(Request::Quotes(tickers));
         }
+        self.request_proventos();
+
         // Closed positions get no quotes; check their guessed class once per session.
         let open: HashSet<&str> = self.data.report.open().map(|p| p.ticker.as_str()).collect();
         let unchecked: Vec<String> = self
@@ -541,6 +583,29 @@ impl App {
                         Err(e) => self.error(format!("saving asset class: {e:#}")),
                     }
                 }
+                Update::Proventos { ticker, events } => {
+                    let now = Local::now().naive_local();
+                    if let Err(e) = self.db.save_announced_proventos(&ticker, &events, now) {
+                        self.error(format!("saving proventos: {e:#}"));
+                    }
+                    self.data.announced.retain(|a| a.ticker != ticker);
+                    self.data.announced.extend(events);
+                    self.data.provento_checks.insert(ticker, now);
+                }
+                Update::ProventosFailed { ticker, error } => {
+                    self.provento_errors.push(format!("{ticker}: {error}"));
+                    self.proventos_failed.insert(ticker, Instant::now());
+                }
+                Update::ProventosDone => {
+                    self.proventos_pending = false;
+                    if !self.provento_errors.is_empty() {
+                        let errors = std::mem::take(&mut self.provento_errors);
+                        self.error(format!(
+                            "Could not fetch declared proventos from B3 — {}",
+                            errors.join("; ")
+                        ));
+                    }
+                }
                 Update::QuoteFailed { ticker, error } => {
                     self.quote_errors.push(format!("{ticker}: {error}"))
                 }
@@ -602,6 +667,40 @@ impl App {
         self.ensure_history();
         if self.last_refresh.is_none_or(|t| t.elapsed() > AUTO_REFRESH) {
             self.refresh_market();
+        }
+    }
+
+    /// Asks B3 for the declared proventos of open positions not checked in the last hours.
+    fn request_proventos(&mut self) {
+        if self.proventos_pending {
+            return;
+        }
+        let now = Local::now().naive_local();
+        let class = |t: &str| self.data.asset(t).map(|a| a.class);
+        let due: Vec<(String, bool)> = self
+            .data
+            .report
+            .open()
+            .filter(|p| p.class != AssetClass::Bdr)
+            .filter(|p| {
+                self.data
+                    .provento_checks
+                    .get(&p.ticker)
+                    .is_none_or(|at| now - *at > PROVENTOS_TTL)
+            })
+            .filter(|p| {
+                self.proventos_failed
+                    .get(&p.ticker)
+                    .is_none_or(|at| at.elapsed() > PROVENTOS_RETRY)
+            })
+            .map(|p| {
+                let fund = matches!(class(&p.ticker), Some(AssetClass::Fii | AssetClass::Etf));
+                (p.ticker.clone(), fund)
+            })
+            .collect();
+        if !due.is_empty() {
+            self.proventos_pending = true;
+            self.market.request(Request::Proventos(due));
         }
     }
 
@@ -936,6 +1035,23 @@ impl App {
                     let step = if code == KeyCode::Left { -1 } else { 1 };
                     self.div_year =
                         (self.div_year + step).clamp(first.min(today().year()), today().year());
+                    return;
+                }
+                if self.upcoming_focus {
+                    let len = self.visible_upcoming().len();
+                    if !self.upcoming.navigate(code, len)
+                        && matches!(code, KeyCode::Char('u') | KeyCode::Esc)
+                    {
+                        self.upcoming_focus = false;
+                    }
+                    return;
+                }
+                if code == KeyCode::Char('u') {
+                    let len = self.visible_upcoming().len();
+                    if len > 0 {
+                        self.upcoming_focus = true;
+                        self.upcoming.clamp(len);
+                    }
                     return;
                 }
                 let len = self.visible_divs().len();
@@ -1362,6 +1478,7 @@ fn help(db_path: &Path) -> Modal {
         "",
         "Dividends",
         "  ←→  year shown in the monthly chart (bars split by asset class)",
+        "  u    move through the upcoming proventos (declared on B3); u/Esc back to payments",
         "",
         "Import",
         "  Enter  type the path to a B3 export (.xlsx or .csv), Tab completes",

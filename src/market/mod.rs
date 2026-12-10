@@ -2,6 +2,7 @@
 //!
 //! The UI sends [`Request`]s and drains [`Update`]s every tick; only the UI thread touches the DB.
 
+mod b3;
 mod bcb;
 mod yahoo;
 
@@ -13,13 +14,16 @@ use chrono::{Local, NaiveDate};
 use rust_decimal::Decimal;
 use ureq::Agent;
 
-use crate::domain::model::{AssetClass, Quote};
+use crate::domain::model::{AnnouncedProvento, AssetClass, Quote};
 use yahoo::Price;
 
 pub enum Request {
     Quotes(Vec<String>),
     /// (SGS series code, first date to fetch)
     Rates(Vec<(i64, NaiveDate)>),
+    /// Declared proventos of each ticker; `true` marks funds (FIIs, Fiagros), which B3 lists
+    /// apart from companies.
+    Proventos(Vec<(String, bool)>),
     /// Only the listed security type of each ticker (for closed positions, which get no quotes).
     Classify(Vec<String>),
     /// Daily closes for a ticker from `from` through `to`, capped at yesterday.
@@ -36,6 +40,16 @@ pub enum Update {
         ticker: String,
         error: String,
     },
+    /// The proventos a ticker has declared, as B3 lists them now.
+    Proventos {
+        ticker: String,
+        events: Vec<AnnouncedProvento>,
+    },
+    ProventosFailed {
+        ticker: String,
+        error: String,
+    },
+    ProventosDone,
     /// The security type B3 lists for a ticker.
     Classified {
         ticker: String,
@@ -141,6 +155,21 @@ fn worker(requests: Receiver<Request>, updates: Sender<Update>) {
                     }
                 }
                 updates.send(Update::QuotesDone { ok, failed })
+            }
+            Request::Proventos(tickers) => {
+                for (ticker, fund) in tickers {
+                    let update = match b3::fetch(&agent, &ticker, fund) {
+                        Ok(events) => Update::Proventos { ticker, events },
+                        Err(e) => Update::ProventosFailed {
+                            ticker,
+                            error: format!("{e:#}"),
+                        },
+                    };
+                    if updates.send(update).is_err() {
+                        return;
+                    }
+                }
+                updates.send(Update::ProventosDone)
             }
             Request::Classify(tickers) => {
                 // Best effort and silent: delisted tickers simply stay as they are.

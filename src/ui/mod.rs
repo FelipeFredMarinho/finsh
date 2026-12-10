@@ -74,7 +74,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_status(f: &mut Frame, area: Rect, app: &App) {
-    let market = if app.quotes_pending || app.rates_pending {
+    let market = if app.quotes_pending || app.rates_pending || app.proventos_pending {
         Span::styled("⟳ updating market data… ", theme::warning())
     } else {
         match app.data.last_quote_at() {
@@ -114,8 +114,11 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             "↵ details · c chart · t transactions · a add tx · v add dividend · e edit asset · s sort · z closed · w warnings"
         }
         Tab::Transactions => "a add · e edit · d delete · / filter · Esc clear filter · ? help",
+        Tab::Dividends if app.upcoming_focus => {
+            "j/k move through upcoming · u / Esc back to payments · ←→ chart year · ? help"
+        }
         Tab::Dividends => {
-            "←→ chart year · a add · e edit · d delete · / filter · Esc clear filter · ? help"
+            "u upcoming · ←→ chart year · a add · e edit · d delete · / filter · Esc clear filter · ? help"
         }
         Tab::FixedIncome => "a add · e edit/redeem · d delete · r refresh CDI/IPCA · ? help",
         Tab::Import if app.import.preview.is_some() => "↵ import · Esc discard",

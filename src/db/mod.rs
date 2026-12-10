@@ -14,6 +14,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("asset_class_source.sql"),
     include_str!("conversion.sql"),
     include_str!("receipt_dividends.sql"),
+    include_str!("announced_proventos.sql"),
 ];
 
 pub const SERIES_CDI: i64 = 12;

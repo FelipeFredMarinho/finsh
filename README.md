@@ -11,6 +11,9 @@ fixed income — in the spirit of Kinvo / Trademap, with everything stored local
 - **Dividends:** dividends, JCP and FII rendimentos, with totals for this month, YTD, last 12
   months, last year and since the first payment, and a month-by-month chart of each year with
   bars split by asset class (stocks, FIIs, ETFs, BDRs).
+- **Upcoming proventos:** dividends, JCP and FII rendimentos declared on B3 for what you hold,
+  with the amount each pays on your shares at the record date (JCP net of 15% IR), until the
+  payment shows up in an import.
 - **Fixed income:** CDB, LCI/LCA, Tesouro, debentures — prefixed, % of CDI or IPCA+, valued with
   the official CDI/IPCA series from the Banco Central, with estimated income tax (regressive table).
 - **Import from B3:** the *Negociação* and *Movimentação* extracts from the investor area
@@ -81,6 +84,10 @@ Some events can't be imported because B3 only lists the new ticker:
   from B3's listing when quotes refresh, so units like TAEE11 or SANB11 become stocks and ETFs
   become ETFs. A class you set with `e` in Positions is never overridden.
 - Quotes come from Yahoo's unofficial endpoint and are delayed ~15 minutes.
+- Declared proventos come from the JSON behind B3's listed-companies and funds pages (no API
+  key, not a documented API), checked at most twice a day per ticker. BDRs aren't covered. A
+  provento counts as received when an imported payment for the ticker falls on its payment
+  date; shares lent out on the record date are still counted (the borrower pays a Reembolso).
 - Chart history uses Yahoo's daily closes, un-adjusted for splits so they match the share
   counts you held; splits must still be recorded as transactions. B3 dates a split on the day
   the shares are credited, usually a couple of days after the ex-date, so the chart can dip

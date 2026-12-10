@@ -8,9 +8,10 @@ use ratatui::widgets::{Cell, Row, Table};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
-use super::{block, card, col, empty, filter_label, fit, pick, right, theme};
+use super::{block, card, col, empty, fill, filter_label, fit, pick, right, theme};
 use crate::app::App;
-use crate::domain::model::{AssetClass, Dividend};
+use crate::domain::model::{AssetClass, Dividend, DividendKind};
+use crate::domain::portfolio::{Upcoming, UpcomingStatus};
 use crate::num::{fmt_date, fmt_fixed, fmt_money};
 
 /// Net dividends over the windows shown in the summary cards.
@@ -60,10 +61,52 @@ fn periods(divs: &[&Dividend], today: NaiveDate) -> Periods {
     p
 }
 
-fn draw_summary(f: &mut Frame, area: Rect, divs: &[&Dividend], today: NaiveDate) {
+/// Net amount still to come from proventos whose record date has passed.
+fn to_receive(upcoming: &[&Upcoming]) -> Decimal {
+    upcoming
+        .iter()
+        .filter(|u| u.status != UpcomingStatus::IfHeld)
+        .map(|u| u.net)
+        .sum()
+}
+
+fn draw_summary(
+    f: &mut Frame,
+    area: Rect,
+    divs: &[&Dividend],
+    upcoming: &[&Upcoming],
+    today: NaiveDate,
+) {
     let p = periods(divs, today);
     let prev = today.year() - 1;
-    let c: [Rect; 5] = Layout::horizontal([Constraint::Fill(1); 5]).areas(area);
+    let c: [Rect; 6] = Layout::horizontal([Constraint::Fill(1); 6]).areas(area);
+    let next = upcoming
+        .iter()
+        .find(|u| u.status == UpcomingStatus::Entitled && u.provento.pay_date.is_some());
+    let tentative: Decimal = upcoming
+        .iter()
+        .filter(|u| u.status == UpcomingStatus::IfHeld)
+        .map(|u| u.net)
+        .sum();
+    let sub = match next {
+        Some(u) => Some(format!(
+            "next {} {}",
+            u.provento.ticker,
+            u.provento
+                .pay_date
+                .map_or(String::new(), |d| d.format("%d/%m").to_string())
+        )),
+        None if !tentative.is_zero() => Some(format!("{} if held", fmt_money(tentative))),
+        None => Some("nothing declared".into()),
+    };
+    card(
+        f,
+        c[5],
+        "To receive",
+        fmt_money(to_receive(upcoming)),
+        theme::accent(),
+        sub,
+    );
     let value = theme::positive();
     card(
         f,
@@ -79,7 +122,7 @@ fn draw_summary(f: &mut Frame, area: Rect, divs: &[&Dividend], today: NaiveDate)
         &format!("YTD {}", today.year()),
         fmt_money(p.ytd),
         value,
-        Some(format!("{prev} same period {}", fmt_money(p.ytd_prev))),
+        Some(format!("{prev} YTD {}", fmt_money(p.ytd_prev))),
     );
     card(
         f,
@@ -107,7 +150,7 @@ fn draw_summary(f: &mut Frame, area: Rect, divs: &[&Dividend], today: NaiveDate)
         fmt_money(p.total),
         value,
         p.first
-            .map(|d| format!("since {} · {} payments", d.format("%m/%Y"), divs.len())),
+            .map(|d| format!("{} since {}", divs.len(), d.format("%m/%Y"))),
     );
 }
 
@@ -298,18 +341,152 @@ fn draw_year_chart(f: &mut Frame, area: Rect, app: &App, divs: &[&Dividend], yea
     }
 }
 
+/// Value per share with all the decimals B3 declares (R$ 0,0242425), at least two.
+fn per_share(rate: Decimal) -> String {
+    let rate = rate.normalize();
+    format!("R$ {}", fmt_fixed(rate, rate.scale().clamp(2, 8)))
+}
+
+/// Most upcoming proventos listed before the rest are summarized.
+const UPCOMING_ROWS: usize = 8;
+
+/// Declared proventos still to be paid, with what they pay on the shares held.
+/// While focused the list scrolls with the selection; otherwise it shows what fits and counts
+/// the rest.
+fn upcoming_table(
+    area: Rect,
+    upcoming: &[&Upcoming],
+    filter: &str,
+    focus: Option<usize>,
+) -> Table<'static> {
+    let cols = [
+        col(10, 0),
+        col(8, 0),
+        col(11, 3),
+        col(11, 4),
+        col(8, 0),
+        col(14, 5),
+        col(13, 0),
+        fill(14, 6),
+    ];
+    let keep = fit(area.width, &cols);
+    let rows: Vec<Row> = upcoming
+        .iter()
+        .map(|u| {
+            let p = &u.provento;
+            let (note, style) = match u.status {
+                UpcomingStatus::IfHeld => (
+                    format!("if held at the end of {}", fmt_date(p.record_date)),
+                    theme::dim(),
+                ),
+                UpcomingStatus::NotImported => {
+                    ("paid? import Movimentação".to_string(), theme::warning())
+                }
+                UpcomingStatus::Entitled if p.kind == DividendKind::Jcp => {
+                    ("net of 15% IR".to_string(), Style::new())
+                }
+                UpcomingStatus::Entitled => (String::new(), Style::new()),
+            };
+            Row::new(pick(
+                vec![
+                    p.pay_date.map_or("to be set".into(), fmt_date).into(),
+                    p.ticker.clone().bold().into(),
+                    p.kind.label().into(),
+                    fmt_date(p.record_date).into(),
+                    right(crate::num::fmt_qty(u.shares)),
+                    right(per_share(p.rate)),
+                    right(fmt_money(u.net)).style(theme::positive()),
+                    Cell::from(note).style(theme::dim()),
+                ],
+                &keep,
+            ))
+            .style(style)
+        })
+        .collect();
+    let header = Row::new(pick(
+        vec![
+            "Pay date".into(),
+            "Ticker".into(),
+            "Type".into(),
+            "Record date".into(),
+            right("Shares"),
+            right("Per share"),
+            right("Expected"),
+            "".into(),
+        ],
+        &keep,
+    ))
+    .style(theme::dim());
+    let title = format!(
+        "Upcoming · {} to receive{}",
+        fmt_money(to_receive(upcoming)),
+        filter_label(filter, false)
+    );
+    let total = rows.len();
+    let (rows, footer, border) = match focus {
+        Some(i) => (
+            rows,
+            format!(" {} of {total} · u / Esc back to payments ", i + 1),
+            theme::accent(),
+        ),
+        None => {
+            let shown = (area.height.saturating_sub(3) as usize).min(total);
+            let more = match total - shown {
+                0 => String::new(),
+                n => format!("{n} more later, u to browse · "),
+            };
+            (
+                rows.into_iter().take(shown).collect(),
+                format!(" {more}declared on B3 · checked twice a day "),
+                theme::dim(),
+            )
+        }
+    };
+    let mut table = Table::new(rows, super::widths(&cols, &keep))
+        .header(header)
+        .block(
+            block(title)
+                .border_style(border)
+                .title_bottom(Line::styled(footer, theme::dim()).right_aligned()),
+        );
+    if focus.is_some() {
+        table = table
+            .row_highlight_style(theme::selected())
+            .highlight_symbol("▶ ");
+    }
+    table
+}
+
 pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
     let divs = app.visible_divs();
+    let upcoming = app.visible_upcoming();
     let today = Local::now().date_naive();
-    let chart_h = 14.min(area.height.saturating_sub(4) / 2);
-    let [summary, chart, area] = Layout::vertical([
+    // Focused, the list takes up to half the screen.
+    let rows = if app.upcoming_focus {
+        UPCOMING_ROWS.max(area.height.saturating_sub(4) as usize / 2)
+    } else {
+        UPCOMING_ROWS
+    };
+    let upcoming_h = match upcoming.len() {
+        0 => 0,
+        n => n.min(rows) as u16 + 3,
+    };
+    let chart_h = 14.min(area.height.saturating_sub(4 + upcoming_h) / 2);
+    let [summary, chart, upcoming_area, area] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Length(chart_h),
+        Constraint::Length(upcoming_h),
         Constraint::Fill(1),
     ])
     .areas(area);
-    draw_summary(f, summary, &divs, today);
+    draw_summary(f, summary, &divs, &upcoming, today);
     draw_year_chart(f, chart, app, &divs, app.div_year);
+    let upcoming_table = (!upcoming.is_empty()).then(|| {
+        let focus = app
+            .upcoming_focus
+            .then(|| app.upcoming.selected().unwrap_or(0));
+        upcoming_table(upcoming_area, &upcoming, &app.divs.filter, focus)
+    });
     let title = format!(
         "Dividends · {} payments{}",
         divs.len(),
@@ -321,6 +498,9 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
         } else {
             "Nothing matches the filter. Press Esc to clear it."
         };
+        if let Some(t) = upcoming_table {
+            f.render_stateful_widget(t, upcoming_area, &mut app.upcoming.state);
+        }
         return empty(f, area, &title, hint);
     }
 
@@ -374,6 +554,9 @@ pub fn draw(f: &mut Frame, area: Rect, app: &mut App) {
         .block(block(title))
         .row_highlight_style(theme::selected())
         .highlight_symbol("▶ ");
+    if let Some(t) = upcoming_table {
+        f.render_stateful_widget(t, upcoming_area, &mut app.upcoming.state);
+    }
     f.render_stateful_widget(table, area, &mut app.divs.state);
 }
 
